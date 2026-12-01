@@ -13,7 +13,8 @@ export async function GET(request: NextRequest) {
   const code = searchParams.get('code');
 
   try {
-    const where: any = { isActive: true };
+    const includeInactive = searchParams.get('includeInactive') === 'true' && (auth.role === 'admin' || auth.role === 'supervisor');
+    const where: any = includeInactive ? {} : { isActive: true };
     if (floorId) where.floorId = floorId;
     if (id) {
       where.OR = [
@@ -66,16 +67,48 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Check unique code
+    // Check unique code — if previously deactivated (soft-deleted), reactivate & update it cleanly!
     const existing = await prisma.room.findUnique({
       where: { code: code.trim().toUpperCase() },
     });
 
     if (existing) {
-      return NextResponse.json(
-        { error: `Kode ruangan "${code}" sudah terdaftar` },
-        { status: 400 }
-      );
+      if (existing.isActive) {
+        return NextResponse.json(
+          { error: `Kode ruangan "${code}" sudah terdaftar dan aktif` },
+          { status: 400 }
+        );
+      }
+
+      const reactivated = await prisma.room.update({
+        where: { id: existing.id },
+        data: {
+          floorId,
+          name: name.trim(),
+          patrolOrder: Number(patrolOrder) || existing.patrolOrder || 0,
+          hasAc: hasAc !== undefined ? Boolean(hasAc) : existing.hasAc,
+          hasLight: hasLight !== undefined ? Boolean(hasLight) : existing.hasLight,
+          hasMusic: hasMusic !== undefined ? Boolean(hasMusic) : existing.hasMusic,
+          photoGuide: photoGuide?.trim() || existing.photoGuide || null,
+          checklistTemplateId: checklistTemplateId || existing.checklistTemplateId || null,
+          isActive: true,
+        },
+        include: {
+          floor: { select: { id: true, code: true, name: true } },
+          checklistTemplate: { select: { id: true, name: true, items: true, isDefault: true } },
+        },
+      });
+
+      await prisma.activityLog.create({
+        data: {
+          userId: auth.id,
+          action: 'reactivate_room',
+          entityType: 'room',
+          entityId: reactivated.id,
+        },
+      }).catch(() => {});
+
+      return NextResponse.json(reactivated, { status: 200 });
     }
 
     const room = await prisma.room.create({
@@ -200,10 +233,10 @@ export async function PUT(request: NextRequest) {
   }
 }
 
-// DELETE /api/rooms - Soft-delete a room
+// DELETE /api/rooms - Soft-delete a room (Admin & Supervisor / Security PJ)
 export async function DELETE(request: NextRequest) {
   const auth = await getAuthUser();
-  if (!auth || auth.role !== 'admin') {
+  if (!auth || (auth.role !== 'admin' && auth.role !== 'supervisor')) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   }
 

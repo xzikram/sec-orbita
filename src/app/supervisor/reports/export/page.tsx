@@ -51,9 +51,9 @@ export default function ExportReportPage() {
   const [data, setData] = useState<ReportData | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Set default date today
+  // Set default date today in Asia/Makassar (WITA)
   useEffect(() => {
-    setDate(new Date().toISOString().split('T')[0]);
+    setDate(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date()));
   }, []);
 
   useEffect(() => {

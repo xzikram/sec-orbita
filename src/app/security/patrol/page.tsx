@@ -261,12 +261,40 @@ export default function PatrolPage() {
         setOfflineChecks(off);
         setOfflineQrs(offQrs);
         setOfflineQrCount(offQrs.length);
+        try {
+          const cachedRaw = localStorage.getItem('cached-active-session');
+          if (cachedRaw) setSession(JSON.parse(cachedRaw));
+        } catch {}
       })();
     };
 
+    const handleCatalogUpdated = (ev: any) => {
+      const updatedFloors = ev?.detail?.floors;
+      if (Array.isArray(updatedFloors) && updatedFloors.length > 0) {
+        setCatalogFloors(updatedFloors);
+        const rMap: Record<string, any[]> = {};
+        updatedFloors.forEach((cf: any) => {
+          const activeRooms = Array.isArray(cf.rooms) ? cf.rooms.filter((r: any) => r.isActive !== false) : [];
+          if (activeRooms.length > 0) {
+            rMap[cf.id] = activeRooms;
+            if (cf.code) rMap[String(cf.code).toUpperCase()] = activeRooms;
+          }
+        });
+        setCatalogRoomsMap(rMap);
+      }
+    };
+
+    const handleSettingsUpdated = (ev: any) => {
+      if (ev?.detail) setSettings(ev.detail);
+    };
+
     window.addEventListener('offline-sync-complete', handleSyncDone);
+    window.addEventListener('patrol-catalog-updated', handleCatalogUpdated);
+    window.addEventListener('patrol-settings-updated', handleSettingsUpdated);
     return () => {
       window.removeEventListener('offline-sync-complete', handleSyncDone);
+      window.removeEventListener('patrol-catalog-updated', handleCatalogUpdated);
+      window.removeEventListener('patrol-settings-updated', handleSettingsUpdated);
     };
   }, []);
 
@@ -546,31 +574,33 @@ export default function PatrolPage() {
     ) || getFloorById(sf.floorCodeSnapshot) || getFloorById(sf.floorId) || getFloorById(sf.floorNameSnapshot) || floors[0];
 
     const floorRooms = getFloorRoomsForFloor(floor);
+    const activeCodesOnFloor = new Set(floorRooms.map((r: any) => String(r.code || '').toUpperCase()));
     
     const combinedFloorChecked = new Set<string>();
     floorRooms.forEach((r: any) => {
       if (isRoomChecked(r, sf.patrolChecks, offlineChecks, currentSession.id)) {
-        combinedFloorChecked.add(r.code);
+        combinedFloorChecked.add(String(r.code).toUpperCase());
       }
     });
 
-    // Also include any checks registered in sf.patrolChecks for this floor
+    // Only count registered checks that belong to currently active rooms on this floor
     if (Array.isArray(sf.patrolChecks)) {
       sf.patrolChecks.forEach((c: any) => {
-        const cCode = c.roomCodeSnapshot || (c.roomId && dbRoomCodeMap[c.roomId]) || c.roomId;
-        if (cCode) combinedFloorChecked.add(String(cCode));
+        const cCode = String(c.roomCodeSnapshot || (c.roomId && dbRoomCodeMap[c.roomId]) || '').toUpperCase();
+        if (cCode && (activeCodesOnFloor.size === 0 || activeCodesOnFloor.has(cCode))) {
+          combinedFloorChecked.add(cCode);
+        }
       });
     }
 
     const total = floorRooms.length > 0 ? floorRooms.length : (sf.patrolChecks?.length || 1);
     const isExplicitlyCompleted = sf.status === 'completed';
-    // If explicitly completed or checks equal/exceed total, count all as checked
-    const checked = isExplicitlyCompleted ? Math.max(combinedFloorChecked.size, total) : combinedFloorChecked.size;
+    const checked = combinedFloorChecked.size;
     const boundedChecked = Math.min(checked, total);
     const percent = total > 0 ? Math.min(100, Math.round((boundedChecked / total) * 100)) : 0;
 
     const isRequireQr = settings.require_qr !== 'false';
-    const qrScanMode = settings.qr_scan_mode || 'session';
+    const qrScanMode = settings.qr_scan_mode || 'per_floor';
 
     const thisFloorCode = String(floor?.code || sf.floorCodeSnapshot || '').toUpperCase().trim();
     const hasThisFloorQr = sf.qrValidated || offlineQrs.some((q: any) => {
@@ -584,13 +614,13 @@ export default function PatrolPage() {
       qrScanMode === 'per_floor' ? hasThisFloorQr : (hasThisFloorQr || sessionHasQr)
     );
 
-    // Completed if ALL rooms checked OR floor marked completed, AND QR verification satisfied according to configured rule
+    // Completed whenever ALL active rooms on floor are checked AND QR requirement is satisfied (start, middle, or end!)
     let computedStatus: 'completed' | 'waiting_qr' | 'in_progress' | 'pending' = 'pending';
-    if ((percent === 100 || isExplicitlyCompleted) && isQrSatisfied) {
+    if ((percent === 100 || (isExplicitlyCompleted && boundedChecked >= total)) && isQrSatisfied) {
       computedStatus = 'completed';
-    } else if ((percent === 100 || isExplicitlyCompleted) && !isQrSatisfied) {
+    } else if (percent === 100 && !isQrSatisfied) {
       computedStatus = 'waiting_qr';
-    } else if (boundedChecked > 0 || sf.status === 'in_progress') {
+    } else if (boundedChecked > 0 || hasThisFloorQr || sf.status === 'in_progress') {
       computedStatus = 'in_progress';
     } else {
       computedStatus = 'pending';
@@ -964,12 +994,12 @@ export default function PatrolPage() {
         ))}
       </div>
 
-      {(overallProgress === 100 || floorProgress.every((f: any) => f.computedStatus === 'completed')) && (
-        <div style={{ marginTop: '20px', padding: '16px', background: '#f0fdf4', borderRadius: '12px', border: '1px solid #bbf7d0', textAlign: 'center' }} className="animate-scale-in">
+      {isPatrolFullyCompleted ? (
+        <div style={{ marginTop: '20px', padding: '16px', background: 'rgba(16, 185, 129, 0.12)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.35)', textAlign: 'center' }} className="animate-scale-in">
           <div style={{ fontSize: '28px', marginBottom: '8px' }}>🎉</div>
-          <h3 style={{ fontSize: '16px', fontWeight: 700, color: '#166534', margin: '0 0 6px 0' }}>Semua Lantai Telah Selesai!</h3>
-          <p style={{ fontSize: '12px', color: '#15803d', margin: '0 0 14px 0' }}>
-            Seluruh {totalRooms} ruangan telah diperiksa. Selesaikan patroli untuk menyimpan laporan lengkap.
+          <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-success-600)', margin: '0 0 6px 0' }}>Semua Lantai Telah Selesai!</h3>
+          <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 14px 0' }}>
+            Seluruh {totalRooms} ruangan & barcode telah lengkap. Selesaikan patroli untuk menyimpan laporan penuh.
           </p>
           <button
             type="button"
@@ -982,7 +1012,27 @@ export default function PatrolPage() {
             {completingPatrol ? 'Menyimpan Laporan...' : '✅ Selesaikan Patroli'}
           </button>
         </div>
-      )}
+      ) : overallProgress >= 75 ? (
+        <div style={{ marginTop: '16px', padding: '12px 14px', background: 'rgba(245, 158, 11, 0.12)', borderRadius: '12px', border: '1px solid rgba(245, 158, 11, 0.35)', fontSize: '12px', color: 'var(--text-primary)' }}>
+          <div style={{ fontWeight: 800, marginBottom: '4px', color: '#d97706' }}>
+            ⏳ Sedikit lagi selesai ({checkedRooms}/{totalRooms} ruangan):
+          </div>
+          <div style={{ color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+            Masih kurang di:{' '}
+            <strong>
+              {floorProgress
+                .filter((fp: any) => fp.computedStatus !== 'completed')
+                .map((fp: any) =>
+                  fp.computedStatus === 'waiting_qr'
+                    ? `${fp.floor?.code || fp.floorNameSnapshot} (belum scan QR)`
+                    : `${fp.floor?.code || fp.floorNameSnapshot} (${fp.checked}/${fp.total} ruang)`
+                )
+                .join(', ')}
+            </strong>
+            . Selesaikan titik tersebut agar tombol hijau <em>Selesaikan Patroli</em> muncul otomatis.
+          </div>
+        </div>
+      ) : null}
 
       {/* Modal Akhiri Patroli Lebih Awal */}
       {showEarlyFinishModal && (
@@ -1001,7 +1051,7 @@ export default function PatrolPage() {
           backdropFilter: 'blur(3px)'
         }}>
           {showEarlyQrWarning ? (
-            <div className="card animate-scale-in" style={{ width: '100%', maxWidth: '400px', padding: '22px', borderRadius: '16px', boxShadow: '0 10px 25px rgba(0,0,0,0.3)', border: '1px solid #fecaca', background: '#fff' }}>
+            <div className="card animate-scale-in" style={{ width: '100%', maxWidth: '400px', padding: '22px', borderRadius: '16px', boxShadow: '0 10px 25px rgba(0,0,0,0.3)', border: '1px solid #fecaca', background: 'var(--bg-card)' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
                 <div style={{ width: '40px', height: '40px', borderRadius: '50%', background: '#fef2f2', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px' }}>
                   ⚠️

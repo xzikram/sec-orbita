@@ -28,6 +28,7 @@ export default function RoomsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [floorFilter, setFloorFilter] = useState('all');
+  const [showInactive, setShowInactive] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [editingRoom, setEditingRoom] = useState<any | null>(null);
   const [saving, setSaving] = useState(false);
@@ -50,8 +51,8 @@ export default function RoomsPage() {
   const fetchFloors = async () => {
     try {
       const [resFloors, resChecklists] = await Promise.all([
-        fetch('/api/floors'),
-        fetch('/api/checklists').catch(() => null),
+        fetch('/api/floors?includeInactiveRooms=true', { cache: 'no-store' }),
+        fetch('/api/checklists', { cache: 'no-store' }).catch(() => null),
       ]);
       if (resFloors.ok) {
         const data = await resFloors.json();
@@ -184,6 +185,7 @@ export default function RoomsPage() {
 
   const uniqueFloors = [...new Set(floorsRooms.map(r => r.floorName))];
   const filtered = floorsRooms
+    .filter(r => showInactive ? true : r.isActive !== false)
     .filter(r => floorFilter === 'all' || r.floorName === floorFilter)
     .filter(r => r.name.toLowerCase().includes(search.toLowerCase()) || r.code.toLowerCase().includes(search.toLowerCase()));
 
@@ -225,6 +227,14 @@ export default function RoomsPage() {
           <div className={s.tableHeader}>
             <span className={s.tableTitle}>Data Ruangan</span>
             <div className={s.tableActions}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--text-secondary)', cursor: 'pointer', marginRight: '8px' }}>
+                <input
+                  type="checkbox"
+                  checked={showInactive}
+                  onChange={e => setShowInactive(e.target.checked)}
+                />
+                Tampilkan Nonaktif
+              </label>
               <select className={s.searchInput} style={{ width: 160 }} value={floorFilter} onChange={e => setFloorFilter(e.target.value)}>
                 <option value="all">Semua Lantai</option>
                 {uniqueFloors.map(f => <option key={f} value={f}>{f}</option>)}

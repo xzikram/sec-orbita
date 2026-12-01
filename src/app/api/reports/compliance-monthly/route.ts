@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { resolveEffectivePatrolNumber, getShiftByTime } from '@/lib/shifts';
 
 export async function GET(request: NextRequest) {
   const auth = await getAuthUser();
@@ -73,11 +74,17 @@ export async function GET(request: NextRequest) {
       ],
     });
 
-    // Map sessions by dateString_patrolNumber
+    // Map sessions by dateString_effectivePatrolSlot (00:00 per 3 hours)
     const sessionMap: Record<string, typeof sessions[0]> = {};
     sessions.forEach(s => {
       const dStr = s.patrolDate.toISOString().split('T')[0];
-      sessionMap[`${dStr}_${s.patrolNumber}`] = s;
+      const slot = resolveEffectivePatrolNumber(s, dbSchedules);
+      const existing = sessionMap[`${dStr}_${slot}`];
+      const sCount = s.sessionFloors.reduce((acc, sf) => acc + sf.patrolChecks.length, 0);
+      const eCount = existing ? existing.sessionFloors.reduce((acc, sf) => acc + sf.patrolChecks.length, 0) : -1;
+      if (!existing || sCount >= eCount) {
+        sessionMap[`${dStr}_${slot}`] = s;
+      }
     });
 
     // Generate day-by-day structure
@@ -142,13 +149,14 @@ export async function GET(request: NextRequest) {
             remarksText = `${findingsInSession.length} Temuan${remarksText ? ` • ${remarksText}` : ''}`;
           }
 
+          const isPagiSlot = getShiftByTime(sch.startTime).code === 'PAGI';
           daySessions.push({
             patrolNumber: sch.patrolNumber,
             scheduleName: sch.name,
             scheduledRange: `${sch.startTime} - ${sch.endTime}`,
             startTime: sch.startTime,
             endTime: sch.endTime,
-            shiftName: sch.patrolNumber <= 4 ? 'Pagi' : 'Malam',
+            shiftName: isPagiSlot ? 'Pagi' : 'Malam',
             isRun: true,
             status: sess.status,
             actualTimeRange: actualTimeStr,
@@ -161,13 +169,14 @@ export async function GET(request: NextRequest) {
             remarks: remarksText || 'Aman terkendali',
           });
         } else {
+          const isPagiSlot = getShiftByTime(sch.startTime).code === 'PAGI';
           daySessions.push({
             patrolNumber: sch.patrolNumber,
             scheduleName: sch.name,
             scheduledRange: `${sch.startTime} - ${sch.endTime}`,
             startTime: sch.startTime,
             endTime: sch.endTime,
-            shiftName: sch.patrolNumber <= 4 ? 'Pagi' : 'Malam',
+            shiftName: isPagiSlot ? 'Pagi' : 'Malam',
             isRun: false,
             status: 'not_run',
             actualTimeRange: '—',

@@ -1,7 +1,49 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
-import { resolveShiftForSchedule } from '@/lib/shifts';
+import {
+  resolveShiftForSchedule,
+  resolvePatrolSlotFromTime,
+  getTodayMakassar,
+} from '@/lib/shifts';
+import { reconcileSessionAndFloorCompletion } from '@/lib/patrol-completion';
+
+async function reconcileAndAutoCloseStaleSessions(todayDate: Date) {
+  const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
+  const staleSessions = await prisma.patrolSession.findMany({
+    where: {
+      status: 'in_progress',
+      OR: [
+        { patrolDate: { lt: todayDate }, startedAt: { lt: twelveHoursAgo } },
+        { startedAt: { lt: twelveHoursAgo } },
+      ],
+    },
+    select: { id: true, notes: true },
+  });
+
+  for (const stale of staleSessions) {
+    // Reconcile first: if all active rooms & QRs were actually completed (e.g. QR scanned first, rooms checked later),
+    // promote cleanly to 'completed' instead of penalizing officer with 'incomplete'!
+    const reconciled = await reconcileSessionAndFloorCompletion(stale.id);
+    if (reconciled?.sessionCompleted) {
+      continue;
+    }
+
+    const autoNote = '[OTOMATIS DITUTUP SISTEM: Sesi patroli melewati batas waktu operasional (12 jam) tanpa diselesaikan secara penuh]';
+    const mergedNotes = stale.notes?.includes('[OTOMATIS DITUTUP SISTEM')
+      ? stale.notes
+      : [stale.notes, autoNote].filter(Boolean).join('\n');
+
+    await prisma.patrolSession.update({
+      where: { id: stale.id },
+      data: {
+        status: 'incomplete',
+        notes: mergedNotes,
+        completedAt: new Date(),
+      },
+    });
+  }
+}
 
 // GET /api/patrol/sessions - Get patrol sessions
 export async function GET(request: NextRequest) {
@@ -11,35 +53,14 @@ export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const id = searchParams.get('id');
   const userId = searchParams.get('userId');
+  const summaryOnly = searchParams.get('summary') === 'true';
 
-  const todayMakassarStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
+  const todayMakassarStr = getTodayMakassar();
   const todayDate = new Date(todayMakassarStr);
 
-  // Auto-close dangling sessions from past dates or inactive > 12 hours (1 full shift)
+  // Auto-reconcile & close dangling sessions (> 12 hours)
   try {
-    const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
-    const staleSessions = await prisma.patrolSession.findMany({
-      where: {
-        status: 'in_progress',
-        OR: [
-          { patrolDate: { lt: todayDate }, startedAt: { lt: twelveHoursAgo } },
-          { startedAt: { lt: twelveHoursAgo } },
-        ],
-      },
-      select: { id: true },
-    });
-
-    if (staleSessions.length > 0) {
-      const staleIds = staleSessions.map(s => s.id);
-      await prisma.patrolSession.updateMany({
-        where: { id: { in: staleIds } },
-        data: {
-          status: 'incomplete',
-          notes: '[OTOMATIS DITUTUP SISTEM: Sesi patroli melewati batas waktu operasional (12 jam) tanpa diselesaikan secara manual oleh petugas]',
-          completedAt: new Date(),
-        },
-      });
-    }
+    await reconcileAndAutoCloseStaleSessions(todayDate);
   } catch (autoCloseErr) {
     console.error('Auto-close past sessions error:', autoCloseErr);
   }
@@ -54,7 +75,6 @@ export async function GET(request: NextRequest) {
     if (date) {
       where.patrolDate = new Date(date);
     } else {
-      // Cross-midnight resilience: match today's sessions OR any session currently in_progress started within last 12 hours
       where.OR = [
         { patrolDate: todayDate },
         { status: 'in_progress', startedAt: { gte: twelveHoursAgo } },
@@ -64,7 +84,8 @@ export async function GET(request: NextRequest) {
 
   const personal = searchParams.get('personal');
   if (userId) {
-    where.userId = userId;
+    // Security guards can only query another userId if not restricted, or keep personal scope
+    where.userId = auth.role === 'security' && personal === 'true' ? auth.id : userId;
   } else if (personal === 'true' && auth.role === 'security') {
     where.userId = auth.id;
   }
@@ -74,23 +95,34 @@ export async function GET(request: NextRequest) {
     include: {
       user: { select: { id: true, name: true, employeeId: true } },
       schedule: true,
-      shift: { select: { name: true } },
+      shift: { select: { id: true, name: true, code: true } },
       sessionFloors: {
         include: {
           floor: true,
-          patrolChecks: {
-            include: {
-              user: { select: { id: true, name: true, employeeId: true } },
-              findings: true,
-              photos: true,
-            }
-          },
+          patrolChecks: summaryOnly
+            ? {
+                select: {
+                  id: true,
+                  roomId: true,
+                  roomCodeSnapshot: true,
+                  roomNameSnapshot: true,
+                  condition: true,
+                  checkedAt: true,
+                },
+              }
+            : {
+                include: {
+                  user: { select: { id: true, name: true, employeeId: true } },
+                  findings: true,
+                  photos: true,
+                },
+              },
         },
         orderBy: {
           floor: {
-            sortOrder: 'asc'
-          }
-        }
+            sortOrder: 'asc',
+          },
+        },
       },
     },
     orderBy: [
@@ -113,34 +145,12 @@ export async function POST(request: NextRequest) {
     const body = await request.json().catch(() => ({}));
     const { scheduleId, notes, forceNew, resumeSessionId } = body;
 
-    const todayMakassarStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
+    const todayMakassarStr = getTodayMakassar();
     const patrolDate = new Date(todayMakassarStr);
 
-    // 1. Auto-close dangling sessions (> 12 hours)
+    // 1. Auto-reconcile & close dangling sessions (> 12 hours)
     try {
-      const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
-      const staleSessions = await prisma.patrolSession.findMany({
-        where: {
-          status: 'in_progress',
-          OR: [
-            { patrolDate: { lt: patrolDate }, startedAt: { lt: twelveHoursAgo } },
-            { startedAt: { lt: twelveHoursAgo } },
-          ],
-        },
-        select: { id: true },
-      });
-
-      if (staleSessions.length > 0) {
-        const staleIds = staleSessions.map(s => s.id);
-        await prisma.patrolSession.updateMany({
-          where: { id: { in: staleIds } },
-          data: {
-            status: 'incomplete',
-            notes: '[OTOMATIS DITUTUP SISTEM: Sesi patroli melewati batas waktu operasional (12 jam) tanpa diselesaikan secara manual oleh petugas]',
-            completedAt: new Date(),
-          },
-        });
-      }
+      await reconcileAndAutoCloseStaleSessions(patrolDate);
     } catch (autoCloseErr) {
       console.error('Auto-close error before POST:', autoCloseErr);
     }
@@ -191,6 +201,9 @@ export async function POST(request: NextRequest) {
           },
         });
 
+        // Reconcile immediately in case all rooms & QRs were already satisfied before auto-close
+        await reconcileSessionAndFloorCompletion(resumedSession.id, auth.id);
+
         await prisma.activityLog.create({
           data: {
             userId: auth.id,
@@ -198,63 +211,80 @@ export async function POST(request: NextRequest) {
             entityType: 'patrol_session',
             entityId: resumedSession.id,
             metadata: {
-              reason: 'Melanjutkan sesi patroli yang sebelumnya diselesaikan sebagian (incomplete)',
+              reason: 'Melanjutkan sesi patroli yang sebelumnya belum selesai (incomplete)',
               patrolNumber: resumedSession.patrolNumber,
             },
           },
         });
 
-        return NextResponse.json(resumedSession, { status: 200 });
+        const freshResumed = await prisma.patrolSession.findUnique({
+          where: { id: resumedSession.id },
+          include: {
+            user: { select: { id: true, name: true, employeeId: true } },
+            schedule: true,
+            sessionFloors: {
+              include: {
+                floor: true,
+                patrolChecks: { include: { findings: true } },
+              },
+              orderBy: { floor: { sortOrder: 'asc' } },
+            },
+          },
+        });
+
+        return NextResponse.json(freshResumed || resumedSession, { status: 200 });
       }
     }
 
-    // 3. If forceNew is requested: close any active in_progress session for this officer
+    // 3. If forceNew is requested: reconcile first, then close any remaining active in_progress session for this officer
     if (forceNew) {
       const activeToClose = await prisma.patrolSession.findFirst({
         where: {
           userId: auth.id,
-          patrolDate,
           status: 'in_progress',
         },
+        orderBy: { startedAt: 'desc' },
       });
 
       if (activeToClose) {
-        const timeMakassar = new Date().toLocaleTimeString('id-ID', {
-          timeZone: 'Asia/Makassar',
-          hour: '2-digit',
-          minute: '2-digit',
-        });
-        const closeNote = `[DITUTUP UNTUK MEMULAI RONDA BARU: ${timeMakassar} WITA]`;
-        const updatedNotes = [activeToClose.notes, closeNote].filter(Boolean).join('\n');
+        const reconciled = await reconcileSessionAndFloorCompletion(activeToClose.id, auth.id);
+        if (!reconciled?.sessionCompleted) {
+          const timeMakassar = new Date().toLocaleTimeString('id-ID', {
+            timeZone: 'Asia/Makassar',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+          const closeNote = `[DITUTUP UNTUK MEMULAI RONDA BARU: ${timeMakassar} WITA]`;
+          const updatedNotes = [activeToClose.notes, closeNote].filter(Boolean).join('\n');
 
-        await prisma.patrolSession.update({
-          where: { id: activeToClose.id },
-          data: {
-            status: 'incomplete',
-            completedAt: new Date(),
-            notes: updatedNotes,
-          },
-        });
-
-        await prisma.activityLog.create({
-          data: {
-            userId: auth.id,
-            action: 'override_close_patrol',
-            entityType: 'patrol_session',
-            entityId: activeToClose.id,
-            metadata: {
-              reason: 'Menutup sesi lama untuk membuka putaran ronda baru',
-              previousPatrolNumber: activeToClose.patrolNumber,
+          await prisma.patrolSession.update({
+            where: { id: activeToClose.id },
+            data: {
+              status: 'incomplete',
+              completedAt: new Date(),
+              notes: updatedNotes,
             },
-          },
-        });
+          });
+
+          await prisma.activityLog.create({
+            data: {
+              userId: auth.id,
+              action: 'override_close_patrol',
+              entityType: 'patrol_session',
+              entityId: activeToClose.id,
+              metadata: {
+                reason: 'Menutup sesi lama untuk membuka putaran ronda baru',
+                previousPatrolNumber: activeToClose.patrolNumber,
+              },
+            },
+          });
+        }
       }
     } else {
-      // If not forceNew, check if user already has an active session in progress
+      // Check if user already has an active session in progress (within 12h)
       const myActiveSession = await prisma.patrolSession.findFirst({
         where: {
           userId: auth.id,
-          patrolDate,
           status: 'in_progress',
         },
         include: {
@@ -272,29 +302,31 @@ export async function POST(request: NextRequest) {
       });
 
       if (myActiveSession) {
-        return NextResponse.json(myActiveSession, { status: 200 });
+        const reconciled = await reconcileSessionAndFloorCompletion(myActiveSession.id, auth.id);
+        if (!reconciled?.sessionCompleted) {
+          return NextResponse.json(myActiveSession, { status: 200 });
+        }
       }
     }
 
-    // 4. Calculate next sequential patrol number for today (24-hour chronological sequence)
-    // Ronda 1 is whoever starts first today, Ronda 2 is next, etc.
-    const todaySessions = await prisma.patrolSession.findMany({
-      where: { patrolDate },
-      select: { patrolNumber: true },
+    // 4. Permanent Rule: Flexible Patrol Numbering mapped by 3-hour window starting 00:00 WITA (1..8)
+    // Officers can patrol at ANY hour without restriction; Dashboard maps actual start time to Patroli #1..#8.
+    const now = new Date();
+    const allSchedules = await prisma.patrolSchedule.findMany({
+      where: { isActive: true },
+      orderBy: { patrolNumber: 'asc' },
     });
-    const maxNumber = todaySessions.reduce((max, s) => Math.max(max, s.patrolNumber || 0), 0);
-    const nextPatrolNumber = maxNumber + 1;
 
-    // 5. Match schedule record if available (non-blocking reference)
-    const allSchedules = await prisma.patrolSchedule.findMany({ orderBy: { patrolNumber: 'asc' } });
-    const matchingSchedule = allSchedules.find(s => s.patrolNumber === nextPatrolNumber) || allSchedules[0] || null;
+    const slotInfo = resolvePatrolSlotFromTime(now, allSchedules);
+    const assignedPatrolNumber = slotInfo.patrolNumber;
+    const matchingSchedule = slotInfo.schedule || allSchedules.find(s => s.patrolNumber === assignedPatrolNumber) || null;
     const resolvedScheduleId = scheduleId || matchingSchedule?.id || null;
 
-    // 6. Resolve shift dynamically
+    // 5. Resolve shift dynamically from actual start time (07:00-19:00 Shift Pagi, 19:00-07:00 Shift Malam)
     let sessionShiftId = auth.shiftId || '';
     try {
       const activeShifts = await prisma.shift.findMany({ where: { isActive: true } });
-      const resolved = resolveShiftForSchedule(matchingSchedule, activeShifts);
+      const resolved = resolveShiftForSchedule(matchingSchedule, activeShifts, now);
       if (resolved && 'id' in resolved && resolved.id) {
         sessionShiftId = resolved.id;
       }
@@ -305,9 +337,8 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 7. Get all active floors and create session floors
+    // 6. Get all active floors and create session floors
     const floors = await prisma.floor.findMany({ where: { isActive: true }, orderBy: { sortOrder: 'asc' } });
-    const now = new Date();
 
     const session = await prisma.patrolSession.create({
       data: {
@@ -315,7 +346,7 @@ export async function POST(request: NextRequest) {
         scheduleId: resolvedScheduleId,
         shiftId: sessionShiftId,
         patrolDate,
-        patrolNumber: nextPatrolNumber,
+        patrolNumber: assignedPatrolNumber,
         status: 'in_progress',
         startedAt: now,
         notes: notes || null,
@@ -340,7 +371,6 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    // Log activity
     await prisma.activityLog.create({
       data: {
         userId: auth.id,
@@ -348,7 +378,7 @@ export async function POST(request: NextRequest) {
         entityType: 'patrol_session',
         entityId: session.id,
         metadata: {
-          patrolNumber: nextPatrolNumber,
+          patrolNumber: assignedPatrolNumber,
           startedAt: now.toISOString(),
         },
       },
@@ -361,7 +391,7 @@ export async function POST(request: NextRequest) {
   }
 }
 
-// DELETE /api/patrol/sessions - Delete a patrol session with clean cascading (Admin only)
+// DELETE /api/patrol/sessions - Delete a patrol session with clean cascading & physical file cleanup (Admin only)
 export async function DELETE(request: NextRequest) {
   const auth = await getAuthUser();
   if (!auth || auth.role !== 'admin') {
@@ -388,22 +418,21 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Sesi patroli tidak ditemukan' }, { status: 404 });
     }
 
+    let photoPathsToDelete: string[] = [];
+
     await prisma.$transaction(async (tx) => {
-      // 1. Get session floors
       const sessionFloors = await tx.patrolSessionFloor.findMany({
         where: { sessionId: id },
         select: { id: true },
       });
       const sfIds = sessionFloors.map(sf => sf.id);
 
-      // 2. Get checks in these session floors
       const checks = await tx.patrolCheck.findMany({
         where: { sessionFloorId: { in: sfIds } },
         select: { id: true },
       });
       const checkIds = checks.map(c => c.id);
 
-      // 3. Find findings related to this session or checks
       const findings = await tx.finding.findMany({
         where: {
           OR: [
@@ -415,41 +444,40 @@ export async function DELETE(request: NextRequest) {
       });
       const findingIds = findings.map(f => f.id);
 
-      // 4. Delete finding updates
       if (findingIds.length > 0) {
         await tx.findingUpdate.deleteMany({
           where: { findingId: { in: findingIds } },
         });
-        // 5. Delete findings
         await tx.finding.deleteMany({
           where: { id: { in: findingIds } },
         });
       }
 
-      // 6. Delete photos
       if (checkIds.length > 0) {
+        const photos = await tx.patrolPhoto.findMany({
+          where: { checkId: { in: checkIds } },
+          select: { filePath: true },
+        });
+        photoPathsToDelete = photos.map(p => p.filePath).filter(Boolean);
+
         await tx.patrolPhoto.deleteMany({
           where: { checkId: { in: checkIds } },
         });
-        // 7. Delete checks
         await tx.patrolCheck.deleteMany({
           where: { id: { in: checkIds } },
         });
       }
 
-      // 8. Delete session floors
       if (sfIds.length > 0) {
         await tx.patrolSessionFloor.deleteMany({
           where: { id: { in: sfIds } },
         });
       }
 
-      // 9. Delete patrol session
       await tx.patrolSession.delete({
         where: { id },
       });
 
-      // 10. Audit log
       await tx.activityLog.create({
         data: {
           userId: auth.id,
@@ -464,6 +492,21 @@ export async function DELETE(request: NextRequest) {
         },
       });
     });
+
+    // Clean up physical photo files asynchronously (non-blocking)
+    if (photoPathsToDelete.length > 0) {
+      try {
+        const fs = await import('fs/promises');
+        const path = await import('path');
+        const baseDir = process.env.APP_DIR || (process as any)['cwd']();
+        for (const rel of photoPathsToDelete) {
+          const fileName = path.basename(rel);
+          if (!fileName || fileName === '.' || fileName === '..') continue;
+          await fs.unlink(path.join(/*turbopackIgnore: true*/ baseDir, 'public', 'uploads', 'patrol', fileName)).catch(() => {});
+          await fs.unlink(path.join(/*turbopackIgnore: true*/ baseDir, 'uploads', 'patrol', fileName)).catch(() => {});
+        }
+      } catch {}
+    }
 
     return NextResponse.json({ success: true, message: 'Sesi patroli berhasil dihapus' });
   } catch (error: unknown) {

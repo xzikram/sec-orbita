@@ -13,27 +13,53 @@ interface CameraCaptureProps {
   officerName?: string;
 }
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Failed to encode compressed blob'));
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
 export default function CameraCapture({ onCapture, onCancel, watermarkText, roomName, officerName }: CameraCaptureProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState('');
   const [captured, setCaptured] = useState<string | null>(null);
+  const [isCapturing, setIsCapturing] = useState(false);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [isStarting, setIsStarting] = useState(true);
   const [hasTorch, setHasTorch] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
 
+  const stopCameraTracks = useCallback(() => {
+    try {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(t => {
+          try { t.stop(); } catch {}
+        });
+        streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    } catch {}
+    setStream(null);
+    setTorchOn(false);
+  }, []);
+
   const startCamera = useCallback(async (facing: 'environment' | 'user') => {
     setIsStarting(true);
     setError('');
-    setTorchOn(false);
-    try {
-      // Stop existing stream
-      if (stream) {
-        stream.getTracks().forEach(t => t.stop());
-      }
+    stopCameraTracks();
 
+    try {
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: facing,
@@ -43,9 +69,9 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         audio: false,
       });
 
+      streamRef.current = mediaStream;
       setStream(mediaStream);
 
-      // Check for flashlight / torch capability
       try {
         const track = mediaStream.getVideoTracks()[0];
         if (track && typeof (track as any).getCapabilities === 'function') {
@@ -60,10 +86,11 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
 
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
-        await videoRef.current.play();
+        await videoRef.current.play().catch(() => {});
       }
     } catch (err) {
       console.error('Camera error:', err);
+      stopCameraTracks();
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         setError('Izin kamera ditolak. Buka pengaturan browser untuk mengizinkan akses kamera.');
       } else if (err instanceof DOMException && err.name === 'NotFoundError') {
@@ -74,15 +101,19 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     } finally {
       setIsStarting(false);
     }
-  }, [stream]);
+  }, [stopCameraTracks]);
 
   useEffect(() => {
-    startCamera(facingMode);
+    startCamera('environment');
     return () => {
-      if (stream) stream.getTracks().forEach(t => t.stop());
+      stopCameraTracks();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [startCamera, stopCameraTracks]);
+
+  const handleCancel = useCallback(() => {
+    stopCameraTracks();
+    if (onCancel) onCancel();
+  }, [stopCameraTracks, onCancel]);
 
   const switchCamera = () => {
     const newFacing = facingMode === 'environment' ? 'user' : 'environment';
@@ -91,9 +122,10 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
   };
 
   const toggleTorch = async () => {
-    if (!stream) return;
+    const activeStream = streamRef.current || stream;
+    if (!activeStream) return;
     try {
-      const track = stream.getVideoTracks()[0];
+      const track = activeStream.getVideoTracks()[0];
       if (track) {
         const nextState = !torchOn;
         await (track as any).applyConstraints({
@@ -118,7 +150,6 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
       timeZone: 'Asia/Makassar',
     });
 
-    // Dynamic resolution-based scaling (ensures clear legibility on both 720p and 12MP high-res photos)
     const baseDimension = Math.min(width, height);
     const scale = Math.max(1, baseDimension / 720);
 
@@ -128,15 +159,12 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     const subFontSize = Math.round(Math.max(12, 12.5 * scale));
     const badgeFontSize = Math.round(Math.max(11, 11 * scale));
 
-    // Semi-transparent high-contrast dark bar at bottom
     ctx.fillStyle = 'rgba(15, 23, 42, 0.75)';
     ctx.fillRect(0, height - barHeight, width, barHeight);
 
-    // Subtle brand accent stripe at the top edge of the banner
     ctx.fillStyle = '#0ea5e9';
     ctx.fillRect(0, height - barHeight, width, Math.max(2, Math.round(2 * scale)));
 
-    // Helper: truncate text safely with ellipsis if room name is too long to prevent colliding with timestamp
     const maxLeftWidth = width * 0.55;
     const truncateText = (text: string, maxW: number, font: string): string => {
       ctx.font = font;
@@ -162,7 +190,6 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     const row1Y = height - barHeight + Math.round(barHeight * 0.38);
     const row2Y = height - barHeight + Math.round(barHeight * 0.74);
 
-    // 1. Left Column: Room Name (Bold) & Officer Name
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
 
@@ -174,10 +201,9 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     ctx.font = leftSubFont;
     ctx.fillText(safeBottomText, paddingX, row2Y);
 
-    // 2. Right Column: Timestamp (Bold WITA) & Hospital Name
     ctx.textAlign = 'right';
     if (showTimestamp) {
-      ctx.fillStyle = '#38bdf8'; // High-visibility bright cyan for time
+      ctx.fillStyle = '#38bdf8';
       ctx.font = `bold ${Math.round(subFontSize * 1.08)}px Inter, -apple-system, monospace`;
       ctx.fillText(rightTopText, width - paddingX, row1Y);
     }
@@ -187,7 +213,6 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     ctx.fillText(rightBottomText, width - paddingX, row2Y);
     ctx.textAlign = 'left';
 
-    // 3. Top-left discreet security badge
     ctx.fillStyle = 'rgba(15, 23, 42, 0.45)';
     const badgeText = '🛡️ PATROL VERIFIED';
     ctx.font = `bold ${badgeFontSize}px Inter, sans-serif`;
@@ -199,26 +224,34 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     ctx.fillText(badgeText, Math.round(20 * scale), Math.round(12 * scale + badgeHeight / 2));
   };
 
-  const takePhoto = async () => {
-    if (!videoRef.current || !canvasRef.current) return;
-
+  const renderWatermarkedAndCompress = async (
+    source: CanvasImageSource,
+    srcWidth: number,
+    srcHeight: number
+  ): Promise<{ file: File; preview: string }> => {
     const settings = getCachedSettings();
-    const qualityNum = parseInt(settings.compression_quality || '80', 10);
-    const quality = Math.max(0.3, Math.min(1.0, isNaN(qualityNum) ? 0.8 : qualityNum / 100));
+    const qualityNum = parseInt(settings.compression_quality || '78', 10);
+    const quality = Math.max(0.4, Math.min(0.88, isNaN(qualityNum) ? 0.78 : qualityNum / 100));
 
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    // Scale to max 1280px BEFORE drawing so 12MP native camera images compress in < 100ms without RAM spikes!
+    const MAX_DIM = 1280;
+    let targetW = srcWidth || 1280;
+    let targetH = srcHeight || 960;
+    if (targetW > MAX_DIM || targetH > MAX_DIM) {
+      const ratio = Math.min(MAX_DIM / targetW, MAX_DIM / targetH);
+      targetW = Math.round(targetW * ratio);
+      targetH = Math.round(targetH * ratio);
+    }
+
+    const canvas = canvasRef.current!;
+    canvas.width = targetW;
+    canvas.height = targetH;
 
     const ctx = canvas.getContext('2d')!;
-    ctx.drawImage(video, 0, 0);
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+    addWatermark(ctx, targetW, targetH);
 
-    // Add watermark
-    addWatermark(ctx, canvas.width, canvas.height);
-
-    // Compress using dynamic quality from system settings
-    const blob = await new Promise<Blob | null>((resolve) => {
+    let finalBlob = await new Promise<Blob | null>((resolve) => {
       try {
         canvas.toBlob(b => resolve(b), 'image/jpeg', quality);
       } catch {
@@ -226,36 +259,53 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
       }
     });
 
-    const preview = canvas.toDataURL('image/jpeg', quality);
-    let finalBlob: Blob;
-
-    if (blob) {
-      finalBlob = blob;
-      if (blob.size > 700 * 1024) {
-        try {
-          const file = new File([blob], 'photo.jpg', { type: 'image/jpeg' });
-          const compressed = await imageCompression(file, {
-            maxSizeMB: 0.5,
-            maxWidthOrHeight: 1280,
-            useWebWorker: true,
-          });
-          finalBlob = compressed;
-        } catch (compErr) {
-          console.warn('Image compression warning:', compErr);
-        }
+    if (finalBlob && finalBlob.size > 420 * 1024) {
+      try {
+        const tempFile = new File([finalBlob], 'photo.jpg', { type: 'image/jpeg' });
+        finalBlob = await imageCompression(tempFile, {
+          maxSizeMB: 0.35,
+          maxWidthOrHeight: 1280,
+          useWebWorker: true,
+        });
+      } catch (compErr) {
+        console.warn('Image compression warning:', compErr);
       }
+    }
+
+    let compressedPreview: string;
+    if (finalBlob) {
+      compressedPreview = await blobToDataUrl(finalBlob);
     } else {
-      // Safe fallback if toBlob is null (memory constraint or orientation change)
-      const bin = atob(preview.split(',')[1]);
+      compressedPreview = canvas.toDataURL('image/jpeg', 0.75);
+      const bin = atob(compressedPreview.split(',')[1]);
       const arr = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
       finalBlob = new Blob([arr], { type: 'image/jpeg' });
     }
 
-    setCaptured(preview);
-
     const file = new File([finalBlob], `patrol-${Date.now()}.jpg`, { type: 'image/jpeg' });
-    onCapture(file, preview);
+    return { file, preview: compressedPreview };
+  };
+
+  const takePhoto = async () => {
+    if (!videoRef.current || !canvasRef.current || isCapturing) return;
+    const video = videoRef.current;
+    if (!video.videoWidth || !video.videoHeight) return;
+
+    setIsCapturing(true);
+    try {
+      const srcW = video.videoWidth;
+      const srcH = video.videoHeight;
+      const { file, preview } = await renderWatermarkedAndCompress(video, srcW, srcH);
+
+      // Immediately release hardware camera tracks so phone stays cool and QR scanner never conflicts!
+      stopCameraTracks();
+
+      setCaptured(preview);
+      onCapture(file, preview);
+    } finally {
+      setIsCapturing(false);
+    }
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -264,58 +314,25 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     const selectedFile = e.target.files?.[0];
     if (!selectedFile) return;
 
+    setIsCapturing(true);
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = async () => {
-        if (!canvasRef.current) return;
-        const canvas = canvasRef.current;
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d')!;
-        ctx.drawImage(img, 0, 0);
-
-        // Add the exact same watermark
-        addWatermark(ctx, canvas.width, canvas.height);
-
-        const blob = await new Promise<Blob | null>((resolve) => {
-          try {
-            canvas.toBlob(b => resolve(b), 'image/jpeg', 0.80);
-          } catch {
-            resolve(null);
-          }
-        });
-
-        const preview = canvas.toDataURL('image/jpeg', 0.8);
-        let finalBlob: Blob;
-
-        if (blob) {
-          finalBlob = blob;
-          if (blob.size > 700 * 1024) {
-            try {
-              const compressFile = new File([blob], 'photo.jpg', { type: 'image/jpeg' });
-              finalBlob = await imageCompression(compressFile, {
-                maxSizeMB: 0.5,
-                maxWidthOrHeight: 1280,
-                useWebWorker: true,
-              });
-            } catch (compErr) {
-              console.warn('Compression fallback warning:', compErr);
-            }
-          }
-        } else {
-          const bin = atob(preview.split(',')[1]);
-          const arr = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-          finalBlob = new Blob([arr], { type: 'image/jpeg' });
+        try {
+          if (!canvasRef.current) return;
+          const { file, preview } = await renderWatermarkedAndCompress(img, img.width, img.height);
+          stopCameraTracks();
+          setCaptured(preview);
+          onCapture(file, preview);
+        } finally {
+          setIsCapturing(false);
         }
-
-        setCaptured(preview);
-        const resultFile = new File([finalBlob], `patrol-${Date.now()}.jpg`, { type: 'image/jpeg' });
-        onCapture(resultFile, preview);
       };
+      img.onerror = () => setIsCapturing(false);
       img.src = reader.result as string;
     };
+    reader.onerror = () => setIsCapturing(false);
     reader.readAsDataURL(selectedFile);
   };
 
@@ -342,7 +359,7 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
               />
             </label>
             <button className="btn btn-outline" onClick={() => startCamera(facingMode)}>Coba Buka Kamera Web</button>
-            {onCancel && <button className="btn btn-ghost" onClick={onCancel}>Batal</button>}
+            {onCancel && <button className="btn btn-ghost" onClick={handleCancel}>Batal</button>}
           </div>
         </div>
         <canvas ref={canvasRef} className={styles.hiddenCanvas} />
@@ -366,10 +383,10 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         </div>
       ) : (
         <div className={styles.cameraArea}>
-          {isStarting && (
+          {(isStarting || isCapturing) && (
             <div className={styles.loadingOverlay}>
               <div className={styles.spinner} />
-              <span>Membuka kamera...</span>
+              <span>{isCapturing ? 'Menyimpan foto...' : 'Membuka kamera...'}</span>
             </div>
           )}
           <video ref={videoRef} className={styles.video} playsInline muted autoPlay />
@@ -379,11 +396,11 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
           </div>
           <div className={styles.controls}>
             {onCancel && (
-              <button className={styles.ctrlBtn} onClick={onCancel} title="Kembali">
+              <button className={styles.ctrlBtn} onClick={handleCancel} title="Kembali">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
               </button>
             )}
-            <button className={styles.captureBtn} onClick={takePhoto} aria-label="Ambil foto">
+            <button className={styles.captureBtn} onClick={takePhoto} disabled={isCapturing || isStarting} aria-label="Ambil foto">
               <div className={styles.captureBtnInner} />
             </button>
             <div style={{ display: 'flex', gap: '8px' }}>

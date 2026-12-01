@@ -1,9 +1,7 @@
 /* ============================================================
    SECURITY PATROL MONITORING SYSTEM
-   RS Mata JEC ORBITA — Design System
+   RS Mata JEC ORBITA — Design System (Offline-First System Font Stack)
    ============================================================ */
-
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
 
 /* ============================================================
    DESIGN TOKENS
@@ -159,6 +157,7 @@
   --color-neutral-300: #3f3f46;
   --color-neutral-200: #27272a;
   --color-neutral-100: #1e1e22;
+  --color-neutral-50: #141720;
   --color-white: #FFFFFF;
   --text-on-primary: #FFFFFF;
   --text-on-dark: #FFFFFF;
@@ -677,10 +676,10 @@ ul, ol {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  padding: 6px 2px;
+  padding: 5px 2px;
   color: var(--text-muted);
-  font-size: 11px;
-  font-weight: var(--font-weight-medium);
+  font-size: 10.5px;
+  font-weight: var(--font-weight-semibold);
   transition: all var(--transition-base);
   -webkit-tap-highlight-color: transparent;
   position: relative;
@@ -688,6 +687,9 @@ ul, ol {
   flex: 1;
   min-width: 0;
   text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bottom-nav-item.active {

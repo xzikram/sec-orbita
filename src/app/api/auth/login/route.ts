@@ -2,42 +2,36 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { verifyPassword, generateToken, setAuthCookie } from '@/lib/auth';
 
-// Simple in-memory rate limiter
+// Shared-NAT Safe Rate Limiter:
+// Tracks per (IP + employeeId) so one officer mistyping their password on Hospital Wi-Fi
+// NEVER locks out all other officers sharing the same hospital router IP!
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-const MAX_ATTEMPTS = 5;
+const MAX_ACCOUNT_ATTEMPTS = 8;
+const MAX_IP_FLOOD_ATTEMPTS = 50;
 const WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 
-function checkRateLimit(ip: string): boolean {
+function checkRateLimit(key: string, limit: number): boolean {
   const now = Date.now();
-  const entry = loginAttempts.get(ip);
+  const entry = loginAttempts.get(key);
   if (!entry || now > entry.resetAt) {
-    loginAttempts.set(ip, { count: 1, resetAt: now + WINDOW_MS });
+    loginAttempts.set(key, { count: 1, resetAt: now + WINDOW_MS });
     return true;
   }
-  if (entry.count >= MAX_ATTEMPTS) return false;
+  if (entry.count >= limit) return false;
   entry.count++;
   return true;
 }
 
-// Cleanup old entries every 30 minutes
 setInterval(() => {
   const now = Date.now();
-  for (const [ip, entry] of loginAttempts) {
-    if (now > entry.resetAt) loginAttempts.delete(ip);
+  for (const [k, entry] of loginAttempts) {
+    if (now > entry.resetAt) loginAttempts.delete(k);
   }
 }, 30 * 60 * 1000);
 
 export async function POST(request: NextRequest) {
   try {
-    const ip = request.headers.get('x-forwarded-for') || request.headers.get('x-real-ip') || 'unknown';
-
-    if (!checkRateLimit(ip)) {
-      return NextResponse.json(
-        { error: 'Terlalu banyak percobaan login. Coba lagi dalam 15 menit.' },
-        { status: 429 }
-      );
-    }
-
+    const rawIp = request.headers.get('x-real-ip') || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
     const body = await request.json();
     const { employeeId, password } = body;
 
@@ -45,8 +39,19 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'ID Karyawan dan password wajib diisi' }, { status: 400 });
     }
 
+    const cleanEmployeeId = String(employeeId).trim().toUpperCase();
+    const accountKey = `acct:${rawIp}:${cleanEmployeeId}`;
+    const ipKey = `ip:${rawIp}`;
+
+    if (!checkRateLimit(ipKey, MAX_IP_FLOOD_ATTEMPTS) || !checkRateLimit(accountKey, MAX_ACCOUNT_ATTEMPTS)) {
+      return NextResponse.json(
+        { error: 'Terlalu banyak percobaan gagal untuk akun ini. Coba lagi dalam 15 menit.' },
+        { status: 429 }
+      );
+    }
+
     const user = await prisma.user.findUnique({
-      where: { employeeId },
+      where: { employeeId: cleanEmployeeId },
       include: { shift: true },
     });
 
@@ -63,8 +68,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'ID Karyawan atau password salah' }, { status: 401 });
     }
 
-    // Reset rate limit on successful login
-    loginAttempts.delete(ip);
+    // Clear failed attempts for this account on successful login
+    loginAttempts.delete(accountKey);
 
     const authUser = {
       id: user.id,
@@ -80,17 +85,15 @@ export async function POST(request: NextRequest) {
     const isHttps = forwardedProto === 'https' || request.url.startsWith('https:');
     await setAuthCookie(token, isHttps);
 
-    // Log activity
     await prisma.activityLog.create({
       data: {
         userId: user.id,
         action: 'login',
         entityType: 'session',
-        metadata: { ip },
+        metadata: { ip: rawIp },
       },
-    });
+    }).catch(() => {});
 
-    // Determine redirect based on role
     const redirectMap = {
       security: '/security/dashboard',
       supervisor: '/supervisor/reports',
@@ -108,4 +111,3 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Terjadi kesalahan server' }, { status: 500 });
   }
 }
-

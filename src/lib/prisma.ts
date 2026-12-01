@@ -4,12 +4,17 @@ import { PrismaMariaDb } from '@prisma/adapter-mariadb';
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
 
 function createPrismaClient() {
-  let connectionConfig = {
+  let connectionConfig: Record<string, any> = {
     host: '127.0.0.1',
     port: 3306,
     user: 'root',
     password: '',
     database: 'security_patrol',
+    allowPublicKeyRetrieval: true,
+    connectionLimit: 15,
+    acquireTimeout: 15000,
+    connectTimeout: 10000,
+    idleTimeout: 600,
   };
 
   const dbUrl = process.env.DATABASE_URL;
@@ -18,8 +23,9 @@ function createPrismaClient() {
       const match = dbUrl.match(/mysql:\/\/([^:@]+)(?::([^@]*))?@([^:/]+)(?::(\d+))?\/(.+)/);
       if (match) {
         connectionConfig = {
-          user: match[1],
-          password: match[2] || '',
+          ...connectionConfig,
+          user: decodeURIComponent(match[1]),
+          password: match[2] ? decodeURIComponent(match[2]) : '',
           host: (match[3] === 'localhost' || match[3] === '::1') ? '127.0.0.1' : match[3],
           port: match[4] ? parseInt(match[4], 10) : 3306,
           database: match[5].split('?')[0],
@@ -36,6 +42,6 @@ function createPrismaClient() {
 
 export const prisma = globalForPrisma.prisma || createPrismaClient();
 
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = prisma;
+globalForPrisma.prisma = prisma;
 
 export default prisma;

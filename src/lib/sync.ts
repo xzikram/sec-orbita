@@ -23,6 +23,7 @@ export interface SyncResult {
   findingsSynced: number;
   qrScansSynced: number;
   memoryCleared?: boolean;
+  sessionCompleted?: boolean;
   error?: string;
 }
 
@@ -40,7 +41,6 @@ export async function syncOfflineData(onProgress?: SyncProgressCallback): Promis
     return { success: false, checksSynced: 0, findingsSynced: 0, qrScansSynced: 0, error: 'Perangkat offline' };
   }
 
-  // Concurrency guard: reuse ongoing sync to prevent duplicate requests
   if (activeSyncPromise) {
     return activeSyncPromise;
   }
@@ -60,15 +60,33 @@ export async function syncOfflineData(onProgress?: SyncProgressCallback): Promis
   return activeSyncPromise;
 }
 
+function updateCachedLocalSessionFromSync(serverSession: any) {
+  if (typeof window === 'undefined' || !serverSession?.id) return;
+  try {
+    const currentRaw = localStorage.getItem('cached-active-session');
+    if (!currentRaw) return;
+    const parsed = JSON.parse(currentRaw);
+
+    if (String(parsed.id).startsWith('offline-') || parsed.id === 'session-active' || parsed.id === serverSession.id) {
+      parsed.id = serverSession.id;
+      if (serverSession.patrolNumber) parsed.patrolNumber = serverSession.patrolNumber;
+      if (serverSession.status === 'completed' || serverSession.status === 'incomplete') {
+        parsed.status = serverSession.status;
+        parsed.completedAt = serverSession.completedAt || parsed.completedAt;
+      }
+      localStorage.setItem('cached-active-session', JSON.stringify(parsed));
+    }
+  } catch {}
+}
+
 async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResult> {
-  // Also flush queued error logs to server
   flushQueuedSystemErrors().catch(() => {});
 
   let checksSynced = 0;
   let findingsSynced = 0;
   let qrScansSynced = 0;
+  let sessionCompleted = false;
 
-  // Read local session metadata so we can sync status & migrate offline ID
   let localSession: any = null;
   if (typeof window !== 'undefined') {
     try {
@@ -87,9 +105,9 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
       return { success: true, checksSynced: 0, findingsSynced: 0, qrScansSynced: 0, memoryCleared: true };
     }
 
-    // 1. High-Speed Chunked Batch Upload (/api/patrol/sync-bundle)
-    // Send in chunks of 8-10 checks per HTTP request for lightning-fast, crash-proof upload
-    const CHUNK_SIZE = 10;
+    // 1. Chunked Batch Upload (/api/patrol/sync-bundle)
+    // Send findings & QR scans on the LAST chunk so all preceding room checks already exist in DB!
+    const CHUNK_SIZE = 8;
     const checkChunks: OfflineCheck[][] = [];
     for (let i = 0; i < checks.length; i += CHUNK_SIZE) {
       checkChunks.push(checks.slice(i, i + CHUNK_SIZE));
@@ -103,8 +121,7 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
         const chunk = checkChunks[idx];
         const isLastChunk = idx === checkChunks.length - 1;
 
-        // Attach findings & QR scans to the first or last chunk
-        const chunkFindings = idx === 0 ? findings : [];
+        const chunkFindings = isLastChunk ? findings : [];
         const chunkQrScans = isLastChunk ? qrScans : [];
 
         if (onProgress) {
@@ -123,7 +140,7 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               sessionId: localSession?.id,
-              status: localSession?.status,
+              status: isLastChunk ? localSession?.status : undefined,
               reason: localSession?.earlyReason || localSession?.reason,
               notes: localSession?.earlyNotes || localSession?.notes,
               completedAt: localSession?.completedAt,
@@ -149,19 +166,12 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
             findingsSynced += syncedFnds.length;
             qrScansSynced += syncedQrs.length;
 
-            // Migrate offline session ID to server UUID smoothly without wiping session
-            if (typeof window !== 'undefined' && data.session?.id) {
-              try {
-                const currentRaw = localStorage.getItem('cached-active-session');
-                if (currentRaw) {
-                  const parsed = JSON.parse(currentRaw);
-                  if (String(parsed.id).startsWith('offline-') || parsed.id === 'session-active') {
-                    parsed.id = data.session.id;
-                    parsed.patrolNumber = data.session.patrolNumber || parsed.patrolNumber;
-                    localStorage.setItem('cached-active-session', JSON.stringify(parsed));
-                  }
-                }
-              } catch {}
+            if (data.session?.id) {
+              localSession = { ...(localSession || {}), id: data.session.id };
+              updateCachedLocalSessionFromSync(data.session);
+              if (data.session.status === 'completed') {
+                sessionCompleted = true;
+              }
             }
           } else {
             batchSucceeded = false;
@@ -174,7 +184,6 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
         }
       }
     } else if (findings.length > 0 || qrScans.length > 0) {
-      // Only findings or QR scans
       try {
         const res = await fetch('/api/patrol/sync-bundle', {
           method: 'POST',
@@ -199,18 +208,11 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
           findingsSynced += (data.syncedFindingIds || []).length;
           qrScansSynced += (data.syncedQrScanIds || []).length;
 
-          if (typeof window !== 'undefined' && data.session?.id) {
-            try {
-              const currentRaw = localStorage.getItem('cached-active-session');
-              if (currentRaw) {
-                const parsed = JSON.parse(currentRaw);
-                if (String(parsed.id).startsWith('offline-') || parsed.id === 'session-active') {
-                  parsed.id = data.session.id;
-                  parsed.patrolNumber = data.session.patrolNumber || parsed.patrolNumber;
-                  localStorage.setItem('cached-active-session', JSON.stringify(parsed));
-                }
-              }
-            } catch {}
+          if (data.session?.id) {
+            updateCachedLocalSessionFromSync(data.session);
+            if (data.session.status === 'completed') {
+              sessionCompleted = true;
+            }
           }
         } else {
           batchSucceeded = false;
@@ -231,19 +233,24 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
           const res = await fetch('/api/patrol/checks', {
             method: 'POST',
             body: JSON.stringify({
+              sessionId: check.sessionId || localSession?.id,
               sessionFloorId: check.sessionFloorId,
               roomId: check.roomId,
+              roomCode: check.roomCode,
               acStatus: check.acStatus,
               lightStatus: check.lightStatus,
               checklistValues: check.checklistValues,
               condition: check.condition,
               remarks: check.remarks,
               photoBase64: check.photoBase64,
+              checkedAt: check.checkedAt,
             }),
             headers: { 'Content-Type': 'application/json' },
           });
 
           if (res.ok) {
+            const cData = await res.json().catch(() => null);
+            if (cData?.sessionCompleted) sessionCompleted = true;
             await deleteOfflineCheck(check.id);
             checksSynced++;
           }
@@ -257,7 +264,10 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
           const res = await fetch('/api/findings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(finding),
+            body: JSON.stringify({
+              ...finding,
+              sessionId: finding.sessionId || localSession?.id,
+            }),
           });
           if (res.ok) {
             await deleteOfflineFinding(finding.id);
@@ -275,10 +285,13 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               sessionFloorId: scan.sessionFloorId,
+              floorCode: scan.floorCode,
               qrToken: scan.qrToken,
             }),
           });
           if (res.ok) {
+            const qData = await res.json().catch(() => null);
+            if (qData?.sessionCompleted) sessionCompleted = true;
             await deleteOfflineQrScan(scan.id);
             qrScansSynced++;
           }
@@ -288,7 +301,6 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
       }
     }
 
-    // 3. Complete Wipe of temporary media ONLY when all items are confirmed synced
     const remainingChecksCount = (await getOfflineChecks()).length;
     const remainingFindingsCount = (await getOfflineFindings()).length;
     const remainingQrCount = (await getOfflineQrScans()).length;
@@ -298,14 +310,12 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
     if (allCleaned) {
       try {
         await clearTemporaryOfflineMedia();
-        // NEVER delete 'cached-active-session' during ongoing patrol!
-        // Only clear if the session was explicitly marked completed by officer
         if (typeof window !== 'undefined') {
           const currentRaw = localStorage.getItem('cached-active-session');
           if (currentRaw) {
             try {
               const parsed = JSON.parse(currentRaw);
-              if (parsed.status === 'completed') {
+              if (parsed.status === 'completed' || parsed.status === 'incomplete') {
                 localStorage.removeItem('cached-active-session');
                 localStorage.removeItem('lastPatrolState');
               }
@@ -332,6 +342,7 @@ async function executeSync(onProgress?: SyncProgressCallback): Promise<SyncResul
       findingsSynced,
       qrScansSynced,
       memoryCleared: allCleaned,
+      sessionCompleted,
     };
   } catch (err) {
     console.error('Offline Sync Error:', err);

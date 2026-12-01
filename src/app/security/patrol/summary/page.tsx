@@ -118,20 +118,28 @@ export default function PatrolSummaryPage() {
           setPatrolNumber(s.patrolNumber || 1);
           if (s.schedule?.name) setScheduleName(s.schedule.name);
 
-          // If session was still marked in_progress, finalize it as completed
-          if (s.status === 'in_progress') {
-            try {
-              s.status = 'completed';
-              s.completedAt = s.completedAt || new Date().toISOString();
-              localStorage.setItem('cached-active-session', JSON.stringify(s));
-              localStorage.removeItem('lastPatrolState');
-            } catch {}
+          // Only finalize session as completed if all floors in the session are actually completed!
+          // Prevents accidental premature completion when /summary is preloaded or visited mid-patrol.
+          const allFloorsDone = Array.isArray(s.sessionFloors) && s.sessionFloors.length > 0 && s.sessionFloors.every((sf: any) => sf.status === 'completed');
+          if (s.status === 'in_progress' && allFloorsDone) {
             if (navigator.onLine && s.id && !s.id.startsWith('offline-')) {
               fetch('/api/patrol/sessions/complete', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ sessionId: s.id }),
-              }).catch(() => null);
+              })
+                .then(r => r.ok ? r.json() : null)
+                .then(resData => {
+                  if (resData?.session?.status === 'completed') {
+                    try {
+                      s.status = 'completed';
+                      s.completedAt = resData.session.completedAt || new Date().toISOString();
+                      localStorage.setItem('cached-active-session', JSON.stringify(s));
+                      localStorage.removeItem('lastPatrolState');
+                    } catch {}
+                  }
+                })
+                .catch(() => null);
             }
           }
 

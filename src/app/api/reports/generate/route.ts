@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { resolveEffectivePatrolNumber, getShiftByTime } from '@/lib/shifts';
 
 export async function GET(request: NextRequest) {
   const auth = await getAuthUser();
@@ -177,13 +178,14 @@ export async function GET(request: NextRequest) {
       }),
     ]);
 
-    // Build lookup for 8-patrol matrix
+    // Build lookup for 8-patrol matrix mapped by 3-hour window starting 00:00 WITA
     const checkLookup: Record<string, { condition: string; remarks: string | null; time: string; officer: string }> = {};
     for (const s of sessions) {
+      const slotNum = resolveEffectivePatrolNumber(s, dbSchedules);
       for (const sf of s.sessionFloors) {
         for (const c of sf.patrolChecks) {
-          const keyId = `${c.roomId}_p${s.patrolNumber}`;
-          const keyCode = `${c.roomCodeSnapshot}_p${s.patrolNumber}`;
+          const keyId = `${c.roomId}_p${slotNum}`;
+          const keyCode = `${c.roomCodeSnapshot}_p${slotNum}`;
           const info = {
             condition: c.condition,
             remarks: c.remarks || null,
@@ -196,21 +198,29 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // Schedule run statuses (P1 to P8)
+    // Schedule run statuses (P1 to P8: 00:00 per 3 hours)
     const scheduleMatrix = dbSchedules.map(sch => {
-      const matchSess = sessions.find(s => s.scheduleId === sch.id || s.patrolNumber === sch.patrolNumber);
+      const matchingCandidates = sessions.filter(s => resolveEffectivePatrolNumber(s, dbSchedules) === sch.patrolNumber);
+      // Prefer session with the highest check count if multiple rounds occurred in the same 3h window
+      const matchSess = matchingCandidates.sort((a, b) => {
+        const countA = a.sessionFloors.reduce((sum, sf) => sum + sf.patrolChecks.length, 0);
+        const countB = b.sessionFloors.reduce((sum, sf) => sum + sf.patrolChecks.length, 0);
+        return countB - countA;
+      })[0];
       const checkedRoomsCount = matchSess
         ? matchSess.sessionFloors.reduce((sum, sf) => sum + sf.patrolChecks.length, 0)
         : 0;
       const isRun = matchSess !== undefined && checkedRoomsCount > 0;
+      const resolvedShift = getShiftByTime(sch.startTime);
+      const isPagi = resolvedShift.code === 'PAGI' || resolvedShift.name.toLowerCase().includes('pagi');
       return {
         id: sch.id,
         patrolNumber: sch.patrolNumber,
         name: sch.name,
         startTime: sch.startTime,
         endTime: sch.endTime,
-        shiftName: sch.patrolNumber <= 4 ? 'Shift Pagi' : 'Shift Malam',
-        shiftCode: sch.patrolNumber <= 4 ? 'PAGI' : 'MALAM',
+        shiftName: isPagi ? 'Shift Pagi' : 'Shift Malam',
+        shiftCode: isPagi ? 'PAGI' : 'MALAM',
         isRun,
         status: matchSess ? matchSess.status : 'not_run',
         officer: matchSess?.user?.name || '-',
@@ -257,15 +267,21 @@ export async function GET(request: NextRequest) {
           rate = 100;
         }
 
+        const effectiveNum = resolveEffectivePatrolNumber(s, dbSchedules);
+        const startStrWita = s.startedAt
+          ? new Date(s.startedAt).toLocaleTimeString('en-GB', { timeZone: 'Asia/Makassar', hour: '2-digit', minute: '2-digit', hour12: false }).replace('.', ':')
+          : (s.schedule?.startTime || '—');
+        const resolvedShift = startStrWita !== '—' ? getShiftByTime(startStrWita) : null;
+
         return {
           id: s.id,
-          patrolNumber: s.patrolNumber,
+          patrolNumber: effectiveNum,
           date: s.patrolDate.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }),
           rawDate: s.patrolDate.toISOString().split('T')[0],
-          scheduleName: s.schedule?.name || `Patroli #${s.patrolNumber}`,
-          shiftName: s.shift?.name || 'Shift Pagi',
-          startTime: s.startedAt ? new Date(s.startedAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Makassar', hour: '2-digit', minute: '2-digit' }) : (s.schedule?.startTime || '—'),
-          endTime: s.completedAt ? new Date(s.completedAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Makassar', hour: '2-digit', minute: '2-digit' }) : (s.status === 'in_progress' ? 'Berjalan' : (s.schedule?.endTime || '—')),
+          scheduleName: `Patroli #${effectiveNum}`,
+          shiftName: s.shift?.name || resolvedShift?.name || 'Shift Pagi',
+          startTime: startStrWita,
+          endTime: s.completedAt ? new Date(s.completedAt).toLocaleTimeString('en-GB', { timeZone: 'Asia/Makassar', hour: '2-digit', minute: '2-digit', hour12: false }).replace('.', ':') : (s.status === 'in_progress' ? 'Berjalan' : (s.schedule?.endTime || '—')),
           startedAt: s.startedAt,
           completedAt: s.completedAt,
           officer: s.user?.name || 'Petugas',

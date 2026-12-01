@@ -2,14 +2,32 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
 
+const errorLogRateMap = new Map<string, { count: number; resetAt: number }>();
+
+function allowErrorLog(ip: string): boolean {
+  const now = Date.now();
+  const entry = errorLogRateMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    errorLogRateMap.set(ip, { count: 1, resetAt: now + 60 * 1000 });
+    return true;
+  }
+  if (entry.count >= 15) return false;
+  entry.count++;
+  return true;
+}
+
 // POST /api/system/error-logs - Automatically record client/system errors
 export async function POST(request: NextRequest) {
   try {
+    const ip = request.headers.get('x-real-ip') || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+    if (!allowErrorLog(ip)) {
+      return NextResponse.json({ success: true, throttled: true }, { status: 429 });
+    }
+
     const auth = await getAuthUser().catch(() => null);
     const body = await request.json().catch(() => ({}));
 
-    const ip = request.headers.get('x-forwarded-for') || request.headers.get('x-real-ip') || 'unknown';
-    const userAgent = request.headers.get('user-agent') || body.userAgent || 'unknown';
+    const userAgent = String(request.headers.get('user-agent') || body.userAgent || 'unknown').slice(0, 500);
 
     const message = String(body.message || body.errorMessage || 'Unknown Error').slice(0, 2000);
     const lowerMsg = message.toLowerCase();
@@ -19,22 +37,25 @@ export async function POST(request: NextRequest) {
       lowerMsg.includes('aborted') ||
       lowerMsg.includes('aborterror') ||
       lowerMsg.includes('the operation was aborted') ||
-      lowerMsg.includes('resizeobserver')
+      lowerMsg.includes('resizeobserver') ||
+      lowerMsg.includes('serviceworker') ||
+      lowerMsg.includes('/sw.js')
     ) {
       return NextResponse.json({ success: true, ignored: true });
     }
 
-    const stack = body.stack || body.errorStack || null;
-    const digest = body.digest || null;
+    const rawStack = body.stack || body.errorStack || null;
+    const stackStr = rawStack ? (typeof rawStack === 'string' ? rawStack : JSON.stringify(rawStack)).slice(0, 8000) : null;
+    const digest = body.digest ? String(body.digest).slice(0, 120) : null;
     const url = String(body.url || request.headers.get('referer') || 'unknown').slice(0, 1000);
 
-    // Deduping recent duplicate errors: If exact same message & url occurred within last 15 seconds, avoid spamming
-    const fifteenSecondsAgo = new Date(Date.now() - 15 * 1000);
+    // Deduping recent duplicate errors: If exact same message & url occurred within last 30 seconds, avoid spamming
+    const thirtySecondsAgo = new Date(Date.now() - 30 * 1000);
     const existing = await prisma.systemErrorLog.findFirst({
       where: {
         message,
         url,
-        createdAt: { gte: fifteenSecondsAgo },
+        createdAt: { gte: thirtySecondsAgo },
       },
     });
 
@@ -44,13 +65,13 @@ export async function POST(request: NextRequest) {
 
     const errorLog = await prisma.systemErrorLog.create({
       data: {
-        userId: auth?.id || body.userId || null,
-        userName: auth?.name || body.userName || null,
-        employeeId: auth?.employeeId || body.employeeId || null,
-        role: auth?.role || body.role || null,
+        userId: auth?.id || null,
+        userName: auth?.name || (body.userName ? `${String(body.userName).slice(0, 60)}` : null),
+        employeeId: auth?.employeeId || (body.employeeId ? String(body.employeeId).slice(0, 30) : null),
+        role: auth?.role || null,
         url,
         message,
-        stack: typeof stack === 'string' ? stack : JSON.stringify(stack),
+        stack: stackStr,
         digest,
         userAgent,
         ipAddress: ip,

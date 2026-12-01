@@ -137,7 +137,14 @@ export function generateFloorReportText(data: FloorShareData): string {
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
+    // Only set crossOrigin for external URLs; same-origin /uploads/... must send auth cookies cleanly
+    if (src.startsWith('http://') || src.startsWith('https://')) {
+      try {
+        if (typeof window !== 'undefined' && !src.startsWith(window.location.origin)) {
+          img.crossOrigin = 'anonymous';
+        }
+      } catch {}
+    }
     img.onload = () => resolve(img);
     img.onerror = (err) => reject(err);
     img.src = src;

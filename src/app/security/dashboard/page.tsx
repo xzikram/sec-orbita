@@ -509,7 +509,7 @@ export default function SecurityDashboard() {
       const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
       const [meRes, sessionsRes, findingsRes, floorsRes, staffRes, shiftsRes, lbRes, schedRes] = await Promise.all([
         fetch('/api/auth/me').catch(() => null),
-        fetch(`/api/patrol/sessions?date=${today}`).catch(() => null),
+        fetch(`/api/patrol/sessions?date=${today}&summary=true`).catch(() => null),
         fetch('/api/findings?status=new&limit=100').catch(() => null),
         fetch('/api/floors').catch(() => null),
         fetch('/api/users?role=security').catch(() => null),
@@ -683,7 +683,7 @@ export default function SecurityDashboard() {
         const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
         const [meRes, sessionsRes, findingsRes, floorsRes, staffRes, shiftsRes] = await Promise.all([
           fetch('/api/auth/me', { signal: controller.signal }).catch(() => null),
-          fetch(`/api/patrol/sessions?date=${today}`, { signal: controller.signal }).catch(() => null),
+          fetch(`/api/patrol/sessions?date=${today}&summary=true`, { signal: controller.signal }).catch(() => null),
           fetch('/api/findings?status=new&limit=100', { signal: controller.signal }).catch(() => null),
           fetch('/api/floors', { signal: controller.signal }).catch(() => null),
           fetch('/api/users?role=security', { signal: controller.signal }).catch(() => null),

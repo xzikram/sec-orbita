@@ -4,17 +4,20 @@ import { getAuthUser } from '@/lib/auth';
 import { OFFICIAL_QR_MAP } from '@/lib/qr-constants';
 
 // GET /api/floors - List floors with rooms and guaranteed official physical QR tokens
-export async function GET() {
+export async function GET(request: Request) {
   const auth = await getAuthUser();
   if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   try {
+    const { searchParams } = new URL(request.url);
+    const includeInactiveRooms = searchParams.get('includeInactiveRooms') === 'true' && (auth.role === 'admin' || auth.role === 'supervisor');
+
     const floors = await prisma.floor.findMany({
       where: { isActive: true },
       include: {
         building: { select: { id: true, name: true, code: true } },
         rooms: {
-          where: { isActive: true },
+          where: includeInactiveRooms ? undefined : { isActive: true },
           orderBy: { patrolOrder: 'asc' },
           include: {
             checklistTemplate: {
@@ -38,7 +41,9 @@ export async function GET() {
       };
     });
 
-    return NextResponse.json(formattedFloors);
+    return NextResponse.json(formattedFloors, {
+      headers: { 'Cache-Control': 'no-store' },
+    });
   } catch (error: any) {
     console.error('Fetch floors error:', error);
     return NextResponse.json({ error: error?.message || 'Gagal memuat lantai' }, { status: 500 });

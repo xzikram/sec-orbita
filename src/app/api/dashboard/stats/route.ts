@@ -1,16 +1,14 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { getMakassarDayBoundsUtc } from '@/lib/shifts';
 
 // GET /api/dashboard/stats - Real-time statistics connected with Security App
 export async function GET() {
   const auth = await getAuthUser();
   if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const todayMakassarStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Makassar' });
-  const todayDate = new Date(todayMakassarStr);
-  const todayMidnight = new Date();
-  todayMidnight.setHours(0, 0, 0, 0);
+  const { patrolDateUtc: todayDate, startUtc: todayMidnight } = getMakassarDayBoundsUtc();
 
   const [
     totalUsers,

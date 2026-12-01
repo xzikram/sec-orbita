@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { resolveEffectivePatrolNumber, getMakassarTimeParts } from '@/lib/shifts';
 import * as XLSX from 'xlsx';
 
 export async function GET(request: NextRequest) {
@@ -288,15 +289,15 @@ export async function GET(request: NextRequest) {
       ],
     });
 
-    // Filter by shift if specified
+    // Filter by shift if specified (2 hospital shifts: Pagi 07:00-19:00, Malam 19:00-07:00)
     const sessions = rawSessions.filter(s => {
       if (shiftParam === 'all') return true;
       const sName = (s.shift?.name || '').toLowerCase();
-      const schedName = (s.schedule?.name || '').toLowerCase();
-      const startTime = s.schedule?.startTime || '';
-      if (shiftParam === 'pagi') return sName.includes('pagi') || schedName.includes('pagi') || (startTime >= '06:00' && startTime < '14:00');
-      if (shiftParam === 'siang') return sName.includes('siang') || schedName.includes('siang') || (startTime >= '14:00' && startTime < '22:00');
-      if (shiftParam === 'malam') return sName.includes('malam') || schedName.includes('malam') || startTime >= '22:00' || startTime < '06:00';
+      const startWita = s.startedAt ? getMakassarTimeParts(s.startedAt).timeStr : (s.schedule?.startTime || '');
+      const isPagiTime = startWita >= '07:00' && startWita < '19:00';
+      if (shiftParam === 'pagi') return sName.includes('pagi') || (startWita ? isPagiTime : false);
+      if (shiftParam === 'malam') return sName.includes('malam') || (startWita ? !isPagiTime : false);
+      if (shiftParam === 'siang') return startWita >= '14:00' && startWita < '22:00';
       return true;
     });
 
@@ -448,7 +449,6 @@ export async function GET(request: NextRequest) {
       { wch: 16 },
       { wch: 12 },
     ];
-    XLSX.utils.book_append_sheet(wb, wsSummary, 'Ringkasan Laporan');
 
     // ----------------------------------------------------
     // SHEET 2: REKAP TEMUAN KENDALA (FINDINGS)
@@ -509,7 +509,6 @@ export async function GET(request: NextRequest) {
       { wch: 22 },
       { wch: 20 },
     ];
-    XLSX.utils.book_append_sheet(wb, wsFindings, 'Temuan Kendala');
 
     // ----------------------------------------------------
     // SHEET 4: MATRIKS 8 SESI PATROLI (SHIFT PAGI & MALAM)
@@ -525,20 +524,21 @@ export async function GET(request: NextRequest) {
       orderBy: { sortOrder: 'asc' },
     });
 
-    // Lookup of checks by roomId_p{patrolNumber} and roomCode_p{patrolNumber}
+    // Lookup of checks by roomId_p{slot} and roomCode_p{slot} mapped by 3-hour window starting 00:00 WITA
     const matrixCheckMap: Record<string, { condition: string; remarks: string | null }> = {};
     for (const s of sessions) {
+      const slotNum = resolveEffectivePatrolNumber(s);
       for (const sf of s.sessionFloors) {
         for (const c of sf.patrolChecks) {
-          matrixCheckMap[`${c.roomId}_p${s.patrolNumber}`] = { condition: c.condition, remarks: c.remarks || null };
-          matrixCheckMap[`${c.roomCodeSnapshot}_p${s.patrolNumber}`] = { condition: c.condition, remarks: c.remarks || null };
+          matrixCheckMap[`${c.roomId}_p${slotNum}`] = { condition: c.condition, remarks: c.remarks || null };
+          matrixCheckMap[`${c.roomCodeSnapshot}_p${slotNum}`] = { condition: c.condition, remarks: c.remarks || null };
         }
       }
     }
 
     const patrolHeaders: string[] = [];
     for (let p = 1; p <= 8; p++) {
-      const sessP = sessions.find(s => s.patrolNumber === p);
+      const sessP = sessions.find(s => resolveEffectivePatrolNumber(s) === p);
       if (sessP && sessP.startedAt) {
         const timeStr = new Date(sessP.startedAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Makassar', hour: '2-digit', minute: '2-digit' });
         patrolHeaders.push(`Ronda #${p} (${timeStr} WITA)`);
@@ -594,7 +594,7 @@ export async function GET(request: NextRequest) {
     const officerRow: any[] = ['PETUGAS', 'SECURITY', 'BERTUGAS', '->'];
 
     for (let p = 1; p <= 8; p++) {
-      const matchSess = sessions.find(s => s.patrolNumber === p);
+      const matchSess = sessions.find(s => resolveEffectivePatrolNumber(s) === p);
       const totalChecksInP = matchSess
         ? matchSess.sessionFloors.reduce((sum, sf) => sum + sf.patrolChecks.length, 0)
         : 0;
@@ -699,7 +699,13 @@ export async function GET(request: NextRequest) {
     const complianceMap: Record<string, typeof monthlySessions[0]> = {};
     monthlySessions.forEach(s => {
       const dStr = s.patrolDate.toISOString().split('T')[0];
-      complianceMap[`${dStr}_${s.patrolNumber}`] = s;
+      const slot = resolveEffectivePatrolNumber(s, dbSchedulesForCompliance);
+      const existing = complianceMap[`${dStr}_${slot}`];
+      const sCount = s.sessionFloors.reduce((acc, sf) => acc + sf.patrolChecks.length, 0);
+      const eCount = existing ? existing.sessionFloors.reduce((acc, sf) => acc + sf.patrolChecks.length, 0) : -1;
+      if (!existing || sCount >= eCount) {
+        complianceMap[`${dStr}_${slot}`] = s;
+      }
     });
 
     const complianceRows: any[][] = [

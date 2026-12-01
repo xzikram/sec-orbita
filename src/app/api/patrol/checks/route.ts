@@ -2,9 +2,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
 import { rooms as mockRooms } from '@/lib/dummy-data';
-import { resolveShiftForSchedule } from '@/lib/shifts';
+import {
+  resolveShiftForSchedule,
+  resolvePatrolSlotFromTime,
+  getTodayMakassar,
+} from '@/lib/shifts';
+import { reconcileSessionAndFloorCompletion } from '@/lib/patrol-completion';
 
-// POST /api/patrol/checks - Submit a room check
+// POST /api/patrol/checks - Submit a room check (idempotent per sessionFloor + room)
 export async function POST(request: NextRequest) {
   const auth = await getAuthUser();
   if (!auth || (auth.role !== 'security' && auth.role !== 'admin')) {
@@ -13,15 +18,27 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = await request.json();
-    const { sessionFloorId, roomId, acStatus, lightStatus, condition, remarks, photoBase64, checklistValues } = body;
+    const {
+      sessionId,
+      sessionFloorId,
+      roomId,
+      roomCode,
+      acStatus,
+      lightStatus,
+      condition,
+      remarks,
+      photoBase64,
+      checklistValues,
+      checkedAt,
+    } = body;
 
     let realRoomId = roomId;
-    const isRoomDummy = !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId) || roomId.startsWith('room-');
+    const isRoomDummy = !roomId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(roomId) || String(roomId).startsWith('room-');
 
-    if (isRoomDummy) {
-      let mockRoom = mockRooms.find(r => r.id === roomId || r.code.toLowerCase() === roomId.toLowerCase());
+    if (isRoomDummy && roomId) {
+      let mockRoom = mockRooms.find(r => r.id === roomId || r.code.toLowerCase() === String(roomId).toLowerCase());
       if (!mockRoom) {
-        const match = roomId.match(/^room-([a-z0-9]+)-(\d+)$/i);
+        const match = String(roomId).match(/^room-([a-z0-9]+)-(\d+)$/i);
         if (match) {
           const floorPart = match[1].toLowerCase();
           const numPart = String(match[2]).padStart(2, '0');
@@ -30,7 +47,7 @@ export async function POST(request: NextRequest) {
         }
       }
       if (!mockRoom) {
-        const matchL1 = roomId.match(/^room-(\d+)$/i);
+        const matchL1 = String(roomId).match(/^room-(\d+)$/i);
         if (matchL1) {
           const numPart = String(matchL1[1]).padStart(2, '0');
           const normalizedId = `room-l1-${numPart}`;
@@ -46,59 +63,88 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    let room = await prisma.room.findUnique({ where: { id: realRoomId }, include: { floor: true } });
-    if (!room) {
-      const cleanCode = roomId.replace(/^room-/, '').toUpperCase();
+    let room = realRoomId ? await prisma.room.findUnique({ where: { id: realRoomId }, include: { floor: true } }) : null;
+    if (!room && roomCode) {
+      room = await prisma.room.findUnique({ where: { code: String(roomCode).trim().toUpperCase() }, include: { floor: true } });
+    }
+    if (!room && roomId) {
+      const cleanCode = String(roomId).replace(/^room-/, '').toUpperCase();
       room = await prisma.room.findUnique({ where: { code: cleanCode }, include: { floor: true } });
     }
     if (!room) {
-      room = await prisma.room.findFirst({
-        where: {
-          OR: [
-            { id: realRoomId },
-            { code: { equals: roomId } }
-          ]
-        },
-        include: { floor: true }
-      });
+      return NextResponse.json({ error: `Ruangan '${roomCode || roomId}' tidak ditemukan` }, { status: 404 });
     }
-    if (!room) return NextResponse.json({ error: `Ruangan '${roomId}' tidak ditemukan` }, { status: 404 });
+    realRoomId = room.id;
 
     let realSessionFloorId = sessionFloorId;
-    const isDummy = !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionFloorId) || sessionFloorId.startsWith('sf-');
+    let targetSessionId = '';
+    const isDummy = !sessionFloorId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionFloorId) || String(sessionFloorId).startsWith('sf-');
+
+    const todayStr = getTodayMakassar();
+    const patrolDate = new Date(todayStr);
 
     if (isDummy) {
-      // Today date in Makassar time
-      const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
-      const patrolDate = new Date(todayStr);
+      let session = null;
 
-      // Check if there is an in_progress session today for THIS specific user
-      let session = await prisma.patrolSession.findFirst({
-        where: {
-          userId: auth.id,
-          patrolDate,
-          status: 'in_progress',
-        },
-        include: { sessionFloors: { include: { floor: true } } },
-        orderBy: { startedAt: 'desc' },
-      });
-
-      if (!session) {
-        // Calculate next sequential patrol number for today (24-hour chronological sequence)
-        const todaySessions = await prisma.patrolSession.findMany({
-          where: { patrolDate },
-          select: { patrolNumber: true },
+      // 1. If explicit real sessionId was sent, prefer it
+      if (sessionId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
+        const found = await prisma.patrolSession.findUnique({
+          where: { id: sessionId },
+          include: { sessionFloors: { include: { floor: true } } },
         });
-        const maxNumber = todaySessions.reduce((max, s) => Math.max(max, s.patrolNumber || 0), 0);
-        const nextPatrolNumber = maxNumber + 1;
+        if (found && (auth.role === 'admin' || found.userId === auth.id)) {
+          session = found;
+        }
+      }
 
-        const allSchedules = await prisma.patrolSchedule.findMany({ orderBy: { patrolNumber: 'asc' } });
-        const matchingSchedule = allSchedules.find(s => s.patrolNumber === nextPatrolNumber) || allSchedules[0] || null;
+      // 2. Find current in_progress session for this officer
+      if (!session) {
+        session = await prisma.patrolSession.findFirst({
+          where: {
+            userId: auth.id,
+            status: 'in_progress',
+          },
+          include: { sessionFloors: { include: { floor: true } } },
+          orderBy: { startedAt: 'desc' },
+        });
+      }
+
+      // 3. Anti-Ghost-Session Guard: if check arrived as a delayed retry right after session finished (< 45 mins ago),
+      // attach to that recently finished session instead of spawning a phantom session!
+      if (!session) {
+        const fortyFiveMinsAgo = new Date(Date.now() - 45 * 60 * 1000);
+        const recentFinished = await prisma.patrolSession.findFirst({
+          where: {
+            userId: auth.id,
+            patrolDate,
+            completedAt: { gte: fortyFiveMinsAgo },
+          },
+          include: { sessionFloors: { include: { floor: true } } },
+          orderBy: { completedAt: 'desc' },
+        });
+        if (recentFinished) {
+          const checkTimeMs = checkedAt ? new Date(checkedAt).getTime() : Date.now();
+          const compTimeMs = recentFinished.completedAt ? recentFinished.completedAt.getTime() : Date.now();
+          if (checkTimeMs <= compTimeMs + 5 * 60 * 1000) {
+            session = recentFinished;
+          }
+        }
+      }
+
+      // 4. Create new session mapped by 3-hour slot from 00:00 WITA if genuinely starting offline
+      if (!session) {
+        const now = checkedAt ? new Date(checkedAt) : new Date();
+        const allSchedules = await prisma.patrolSchedule.findMany({
+          where: { isActive: true },
+          orderBy: { patrolNumber: 'asc' },
+        });
+        const slotInfo = resolvePatrolSlotFromTime(now, allSchedules);
+        const matchingSchedule = slotInfo.schedule;
 
         let sessionShiftId = auth.shiftId || '';
         try {
           const activeShifts = await prisma.shift.findMany({ where: { isActive: true } });
-          const resolved = resolveShiftForSchedule(matchingSchedule, activeShifts);
+          const resolved = resolveShiftForSchedule(matchingSchedule, activeShifts, now);
           if (resolved && 'id' in resolved && resolved.id) {
             sessionShiftId = resolved.id;
           }
@@ -110,7 +156,6 @@ export async function POST(request: NextRequest) {
         }
 
         const floors = await prisma.floor.findMany({ where: { isActive: true }, orderBy: { sortOrder: 'asc' } });
-        const now = new Date();
 
         session = await prisma.patrolSession.create({
           data: {
@@ -118,7 +163,7 @@ export async function POST(request: NextRequest) {
             scheduleId: matchingSchedule?.id || null,
             shiftId: sessionShiftId,
             patrolDate,
-            patrolNumber: nextPatrolNumber,
+            patrolNumber: slotInfo.patrolNumber,
             status: 'in_progress',
             startedAt: now,
             sessionFloors: {
@@ -133,50 +178,62 @@ export async function POST(request: NextRequest) {
         });
       }
 
-      const sessionFloor = session.sessionFloors.find(sf => 
-        sf.floorId === room.floorId || 
-        sf.floorCodeSnapshot?.toUpperCase() === room.floor.code?.toUpperCase() ||
-        (sf.floor && sf.floor.code.toUpperCase() === room.floor.code.toUpperCase())
+      let sessionFloor = session.sessionFloors.find(sf =>
+        sf.floorId === room!.floorId ||
+        sf.floorCodeSnapshot?.toUpperCase() === room!.floor.code?.toUpperCase() ||
+        (sf.floor && sf.floor.code.toUpperCase() === room!.floor.code.toUpperCase())
       );
+
       if (!sessionFloor) {
-        return NextResponse.json({ error: 'Lantai patroli tidak terdaftar di sesi aktif' }, { status: 400 });
+        const createdSf = await prisma.patrolSessionFloor.create({
+          data: {
+            sessionId: session.id,
+            floorId: room.floorId,
+            floorNameSnapshot: room.floor.name,
+            floorCodeSnapshot: room.floor.code,
+            status: 'in_progress',
+            startedAt: new Date(),
+          },
+          include: { floor: true },
+        });
+        sessionFloor = createdSf;
       }
 
       realSessionFloorId = sessionFloor.id;
+      targetSessionId = session.id;
     } else {
       const sessionFloor = await prisma.patrolSessionFloor.findUnique({
         where: { id: realSessionFloorId },
-        include: { session: { select: { userId: true } } },
+        include: { session: { select: { id: true, userId: true, notes: true } } },
       });
       if (!sessionFloor) {
         return NextResponse.json({ error: 'Session floor tidak ditemukan' }, { status: 404 });
       }
 
-      // In Option C: If session floor belongs to another officer (e.g. from cached state),
-      // re-route check to current authenticated officer's own session floor
-      if (auth.role === 'security' && sessionFloor.session.userId !== auth.id) {
-        const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
-        const patrolDate = new Date(todayStr);
+      targetSessionId = sessionFloor.session.id;
 
-        let userSession = await prisma.patrolSession.findFirst({
+      // If session floor belongs to another officer (and is not a joined collaborative session), route to officer's own active session
+      const isCollab = Boolean(sessionFloor.session.notes?.includes('[BERGABUNG:'));
+      if (auth.role === 'security' && sessionFloor.session.userId !== auth.id && !isCollab) {
+        const userSession = await prisma.patrolSession.findFirst({
           where: {
             userId: auth.id,
-            patrolDate,
             status: 'in_progress',
           },
           include: { sessionFloors: true },
+          orderBy: { startedAt: 'desc' },
         });
 
         if (userSession) {
-          const matchingSf = userSession.sessionFloors.find(sf => sf.floorId === room.floorId);
+          const matchingSf = userSession.sessionFloors.find(sf => sf.floorId === room!.floorId);
           if (matchingSf) {
             realSessionFloorId = matchingSf.id;
+            targetSessionId = userSession.id;
           }
         }
       }
     }
 
-    // Resolve acStatus & lightStatus with fallback from checklistValues
     let resolvedAcStatus = acStatus;
     if (!resolvedAcStatus && checklistValues && typeof checklistValues === 'object') {
       const acVal = checklistValues['AC'] || checklistValues['ac'];
@@ -195,23 +252,50 @@ export async function POST(request: NextRequest) {
     }
     if (!resolvedLightStatus) resolvedLightStatus = 'off';
 
-    const check = await prisma.patrolCheck.create({
-      data: {
+    const checkTimestamp = checkedAt ? new Date(checkedAt) : new Date();
+
+    // Idempotent check upsert per (sessionFloorId, roomId) to prevent duplicate rows on network retry
+    const existingCheck = await prisma.patrolCheck.findFirst({
+      where: {
         sessionFloorId: realSessionFloorId,
         roomId: realRoomId,
-        userId: auth.id,
-        roomNameSnapshot: room.name,
-        roomCodeSnapshot: room.code,
-        floorNameSnapshot: room.floor.name,
-        roomOrderSnapshot: room.patrolOrder,
-        acStatus: resolvedAcStatus,
-        lightStatus: resolvedLightStatus,
-        checklistValues: checklistValues ? checklistValues : undefined,
-        condition: condition || 'normal',
-        remarks,
-        checkedAt: new Date(),
       },
     });
+
+    const check = existingCheck
+      ? await prisma.patrolCheck.update({
+          where: { id: existingCheck.id },
+          data: {
+            userId: auth.id,
+            roomNameSnapshot: room.name,
+            roomCodeSnapshot: room.code,
+            floorNameSnapshot: room.floor.name,
+            roomOrderSnapshot: room.patrolOrder,
+            acStatus: resolvedAcStatus,
+            lightStatus: resolvedLightStatus,
+            checklistValues: checklistValues ? checklistValues : undefined,
+            condition: condition || 'normal',
+            remarks,
+            checkedAt: checkTimestamp,
+          },
+        })
+      : await prisma.patrolCheck.create({
+          data: {
+            sessionFloorId: realSessionFloorId,
+            roomId: realRoomId,
+            userId: auth.id,
+            roomNameSnapshot: room.name,
+            roomCodeSnapshot: room.code,
+            floorNameSnapshot: room.floor.name,
+            roomOrderSnapshot: room.patrolOrder,
+            acStatus: resolvedAcStatus,
+            lightStatus: resolvedLightStatus,
+            checklistValues: checklistValues ? checklistValues : undefined,
+            condition: condition || 'normal',
+            remarks,
+            checkedAt: checkTimestamp,
+          },
+        });
 
     // Save photo if provided
     if (photoBase64 && typeof photoBase64 === 'string' && photoBase64.length > 100) {
@@ -219,72 +303,79 @@ export async function POST(request: NextRequest) {
         const fs = await import('fs/promises');
         const path = await import('path');
 
-        // Extract base64 data
         const base64Data = photoBase64.replace(/^data:image\/\w+;base64,/, '');
         const buffer = Buffer.from(base64Data, 'base64');
         const fileName = `patrol-${check.id}-${Date.now()}.jpg`;
         const baseDir = process.env.APP_DIR || (process as any)['cwd']();
         const publicUploadDir = path.join(/*turbopackIgnore: true*/ baseDir, 'public', 'uploads', 'patrol');
-        const rootUploadDir = path.join(/*turbopackIgnore: true*/ baseDir, 'uploads', 'patrol');
 
-        // Create directories if they do not exist
         await fs.mkdir(publicUploadDir, { recursive: true }).catch(() => {});
-        await fs.mkdir(rootUploadDir, { recursive: true }).catch(() => {});
+        await fs.writeFile(path.join(/*turbopackIgnore: true*/ publicUploadDir, fileName), buffer);
 
-        // Save to public upload dir
-        const filePath = path.join(/*turbopackIgnore: true*/ publicUploadDir, fileName);
-        await fs.writeFile(filePath, buffer);
-
-        // Also save a copy to root uploads dir for nginx direct mapping fallback
-        try {
-          await fs.writeFile(path.join(/*turbopackIgnore: true*/ rootUploadDir, fileName), buffer);
-        } catch {}
-
-        // Create PatrolPhoto record
-        await prisma.patrolPhoto.create({
-          data: {
-            checkId: check.id,
-            userId: auth.id,
-            filePath: `/uploads/patrol/${fileName}`,
-            originalFilename: fileName,
-            fileSize: buffer.length,
-            mimeType: 'image/jpeg',
-            isPrimary: true,
-            hasWatermark: true,
-            takenAt: new Date(),
-          },
+        const existingPhoto = await prisma.patrolPhoto.findFirst({
+          where: { checkId: check.id },
         });
+
+        if (existingPhoto) {
+          // Remove old replaced file if re-inspecting room
+          if (existingPhoto.filePath) {
+            const oldName = path.basename(existingPhoto.filePath);
+            if (oldName && oldName !== fileName) {
+              await fs.unlink(path.join(/*turbopackIgnore: true*/ publicUploadDir, oldName)).catch(() => {});
+            }
+          }
+          await prisma.patrolPhoto.update({
+            where: { id: existingPhoto.id },
+            data: {
+              filePath: `/uploads/patrol/${fileName}`,
+              originalFilename: fileName,
+              fileSize: buffer.length,
+              takenAt: checkTimestamp,
+            },
+          });
+        } else {
+          await prisma.patrolPhoto.create({
+            data: {
+              checkId: check.id,
+              userId: auth.id,
+              filePath: `/uploads/patrol/${fileName}`,
+              originalFilename: fileName,
+              fileSize: buffer.length,
+              mimeType: 'image/jpeg',
+              isPrimary: true,
+              hasWatermark: true,
+              takenAt: checkTimestamp,
+            },
+          });
+        }
       } catch (photoErr) {
         console.error('Photo save error (non-fatal):', photoErr);
-        // Non-fatal: check is still saved even if photo fails
       }
     }
 
-    // Update session floor status to in_progress if not already completed
-    try {
-      const currentSf = await prisma.patrolSessionFloor.findUnique({
-        where: { id: realSessionFloorId },
-        select: { status: true, startedAt: true },
-      });
-      if (currentSf && currentSf.status !== 'completed') {
-        await prisma.patrolSessionFloor.update({
-          where: { id: realSessionFloorId },
-          data: {
-            status: 'in_progress',
-            startedAt: currentSf.startedAt || new Date(),
-          },
-        });
-      }
-    } catch (sfUpdateErr) {
-      console.warn('Session floor status update notice:', sfUpdateErr);
-    }
+    // Reconcile floor & session completion!
+    // Supports QR scanned at start, middle, OR end: if QR was already scanned earlier on this floor
+    // and this was the final active room on the floor, the floor (and session if 12/12) promotes to 'completed'!
+    const reconciled = targetSessionId
+      ? await reconcileSessionAndFloorCompletion(targetSessionId, auth.id)
+      : null;
 
-    // Log activity
+    const floorSummary = reconciled?.floorStatuses[room.floor.code.toUpperCase()] || null;
+
     await prisma.activityLog.create({
       data: { userId: auth.id, action: 'check_room', entityType: 'patrol_check', entityId: check.id },
-    });
+    }).catch(() => {});
 
-    return NextResponse.json(check, { status: 201 });
+    return NextResponse.json(
+      {
+        ...check,
+        sessionId: targetSessionId,
+        floorStatus: floorSummary?.status || 'in_progress',
+        floorCompleted: floorSummary?.status === 'completed',
+        sessionCompleted: reconciled?.sessionCompleted || false,
+      },
+      { status: 201 }
+    );
   } catch (error: unknown) {
     console.error('Check submission error:', error);
     const msg = error instanceof Error ? error.message : 'Server error';

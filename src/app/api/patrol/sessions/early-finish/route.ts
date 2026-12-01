@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { reconcileSessionAndFloorCompletion } from '@/lib/patrol-completion';
 
 // POST /api/patrol/sessions/early-finish - End an incomplete patrol gracefully with reason
 export async function POST(request: NextRequest) {
@@ -18,7 +19,7 @@ export async function POST(request: NextRequest) {
     }
 
     let session = null;
-    if (sessionId && !String(sessionId).startsWith('offline-')) {
+    if (sessionId && !String(sessionId).startsWith('offline-') && sessionId !== 'session-active') {
       session = await prisma.patrolSession.findUnique({
         where: { id: sessionId },
         include: { sessionFloors: true },
@@ -43,11 +44,34 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const targetSessionId = session.id;
+    // Ownership check (prevent cross-officer IDOR)
     const isOwner = session.userId === auth.id;
+    const isCollaborative = Boolean(
+      session.notes?.includes('[BERGABUNG:') &&
+      (session.notes.includes(auth.employeeId) || session.notes.includes(auth.name))
+    );
+    if (auth.role === 'security' && !isOwner && !isCollaborative) {
+      return NextResponse.json({ error: 'Anda tidak berhak mengakhiri sesi patroli milik petugas lain' }, { status: 403 });
+    }
+
+    // Safeguard: if the patrol is actually 100% completed (like Sakaria's case where UI lagged),
+    // promote it to 'completed' instead of penalizing the officer as 'incomplete'!
+    const reconciled = await reconcileSessionAndFloorCompletion(session.id, auth.id);
+    if (reconciled?.sessionCompleted) {
+      const completedSess = await prisma.patrolSession.findUnique({
+        where: { id: session.id },
+        include: { sessionFloors: true },
+      });
+      return NextResponse.json({
+        success: true,
+        message: 'Seluruh ruangan & QR sudah lengkap — patroli otomatis ditandai Selesai (100%)!',
+        session: completedSess,
+      });
+    }
+
     const actorNote = isOwner
       ? ''
-      : `[DITUTUP OLEH REKAN: ${auth.name} (${auth.employeeId || 'Petugas'})]`;
+      : `[DITUTUP OLEH: ${auth.name} (${auth.employeeId || auth.role})]`;
 
     const formattedNotes = [
       reason ? `[ALASAN BERAKHIR LEBIH AWAL: ${reason}]` : '[SELESAI SEBAGIAN]',
@@ -57,7 +81,7 @@ export async function POST(request: NextRequest) {
     ].filter(Boolean).join('\n');
 
     const updatedSession = await prisma.patrolSession.update({
-      where: { id: targetSessionId },
+      where: { id: session.id },
       data: {
         status: 'incomplete',
         completedAt: new Date(),
@@ -66,7 +90,6 @@ export async function POST(request: NextRequest) {
       include: { sessionFloors: true },
     });
 
-    // Log activity
     await prisma.activityLog.create({
       data: {
         userId: auth.id,
@@ -75,7 +98,7 @@ export async function POST(request: NextRequest) {
         entityId: session.id,
         metadata: { reason, notes },
       },
-    });
+    }).catch(() => {});
 
     return NextResponse.json({
       success: true,

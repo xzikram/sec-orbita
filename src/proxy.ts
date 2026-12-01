@@ -54,12 +54,21 @@ export async function proxy(request: NextRequest) {
   const token = request.cookies.get('patrol-auth-token')?.value;
   const payload = token ? await verifyTokenPayload(token) : null;
 
+  // Protect all patrol & finding photos (/uploads/**) — strictly require valid authenticated session!
+  if (pathname.startsWith('/uploads/') || pathname === '/uploads') {
+    if (!token || !payload) {
+      return new NextResponse('Unauthorized: Login diperlukan untuk mengakses foto patroli', { status: 401 });
+    }
+    const res = NextResponse.next();
+    res.headers.set('Cache-Control', 'private, max-age=86400');
+    return res;
+  }
+
   // Static files and Next.js internals — bypass
   if (
     pathname.startsWith('/_next') ||
     pathname.startsWith('/favicon') ||
     pathname.startsWith('/icons') ||
-    pathname.startsWith('/uploads') ||
     pathname.includes('.')
   ) {
     return NextResponse.next();
@@ -127,7 +136,11 @@ export async function proxy(request: NextRequest) {
 
   if (pathname.startsWith('/supervisor')) {
     if (role === 'admin' && !pathname.includes('/print')) {
-      const target = pathname.includes('/findings') ? '/admin/findings' : '/admin/reports';
+      const target = pathname.includes('/findings')
+        ? '/admin/findings'
+        : pathname.includes('/rooms')
+        ? '/admin/rooms'
+        : '/admin/reports';
       return NextResponse.redirect(new URL(target, request.url));
     }
     if (role !== 'supervisor' && role !== 'admin') {

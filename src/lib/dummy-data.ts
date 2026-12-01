@@ -169,7 +169,7 @@ export const rooms: Room[] = [
   { id: 'room-sb-09', floorId: 'floor-sb', code: 'SB-09', name: 'R GA', patrolOrder: 9, hasAc: false, hasLight: true, photoGuide: 'Foto R GA', isActive: true },
   { id: 'room-sb-10', floorId: 'floor-sb', code: 'SB-10', name: 'R. RM', patrolOrder: 10, hasAc: true, hasLight: true, photoGuide: 'Foto area rekam medis', isActive: true },
   { id: 'room-sb-11', floorId: 'floor-sb', code: 'SB-11', name: 'R. GANTI KARYAWAN', patrolOrder: 11, hasAc: true, hasLight: true, photoGuide: 'Foto ruang ganti', isActive: true },
-  { id: 'room-sb-12', floorId: 'floor-sb', code: 'SB-12', name: 'R. CCTV', patrolOrder: 12, hasAc: true, hasLight: true, photoGuide: 'Foto monitor CCTV', isActive: true },
+  { id: 'room-sb-12', floorId: 'floor-sb', code: 'SB-12', name: 'R. CCTV', patrolOrder: 12, hasAc: true, hasLight: true, photoGuide: 'Foto monitor CCTV', isActive: false },
   { id: 'room-sb-13', floorId: 'floor-sb', code: 'SB-13', name: 'R. PANEL UPS', patrolOrder: 13, hasAc: true, hasLight: true, photoGuide: 'Foto panel UPS', isActive: true },
   { id: 'room-sb-14', floorId: 'floor-sb', code: 'SB-14', name: 'R. PANEL TM INDIKASI', patrolOrder: 14, hasAc: false, hasLight: true, photoGuide: 'Foto panel TM indikasi', isActive: true },
   { id: 'room-sb-15', floorId: 'floor-sb', code: 'SB-15', name: 'TANGGA DARURAT', patrolOrder: 15, hasAc: false, hasLight: true, photoGuide: 'Foto tangga darurat', isActive: true },
@@ -281,6 +281,7 @@ export const rooms: Room[] = [
   { id: 'room-l8-13', floorId: 'floor-8', code: 'L8-13', name: 'JANITOR', patrolOrder: 13, hasAc: false, hasLight: true, photoGuide: 'Foto area janitor', isActive: true },
   { id: 'room-l8-14', floorId: 'floor-8', code: 'L8-14', name: 'R. PANEL', patrolOrder: 14, hasAc: false, hasLight: true, photoGuide: 'Foto panel lantai 8', isActive: true },
   { id: 'room-l8-15', floorId: 'floor-8', code: 'L8-15', name: 'TOILET PERAWAT', patrolOrder: 15, hasAc: false, hasLight: true, photoGuide: 'Foto toilet perawat', isActive: true },
+  { id: 'room-l8-16', floorId: 'floor-8', code: 'L8-16', name: 'Tangga Darurat', patrolOrder: 16, hasAc: false, hasLight: true, photoGuide: 'Foto tangga darurat lantai 8', isActive: true },
 
   // Lantai 9 (L9)
   { id: 'room-l9-01', floorId: 'floor-9', code: 'L9-01', name: 'NURSE STATION', patrolOrder: 1, hasAc: true, hasLight: true, photoGuide: 'Foto nurse station lantai 9', isActive: true },
@@ -317,14 +318,14 @@ export const rooms: Room[] = [
 ];
 
 export const patrolSchedules: PatrolSchedule[] = [
-  { id: 'sched-1', name: 'Patroli 1', patrolNumber: 1, startTime: '07:00', endTime: '10:00' },
-  { id: 'sched-2', name: 'Patroli 2', patrolNumber: 2, startTime: '10:00', endTime: '13:00' },
-  { id: 'sched-3', name: 'Patroli 3', patrolNumber: 3, startTime: '13:00', endTime: '16:00' },
-  { id: 'sched-4', name: 'Patroli 4', patrolNumber: 4, startTime: '16:00', endTime: '19:00' },
-  { id: 'sched-5', name: 'Patroli 5', patrolNumber: 5, startTime: '19:00', endTime: '22:00' },
-  { id: 'sched-6', name: 'Patroli 6', patrolNumber: 6, startTime: '22:00', endTime: '01:00' },
-  { id: 'sched-7', name: 'Patroli 7', patrolNumber: 7, startTime: '01:00', endTime: '04:00' },
-  { id: 'sched-8', name: 'Patroli 8', patrolNumber: 8, startTime: '04:00', endTime: '07:00' },
+  { id: 'sched-1', name: 'Patroli 1', patrolNumber: 1, startTime: '00:00', endTime: '03:00' },
+  { id: 'sched-2', name: 'Patroli 2', patrolNumber: 2, startTime: '03:00', endTime: '06:00' },
+  { id: 'sched-3', name: 'Patroli 3', patrolNumber: 3, startTime: '06:00', endTime: '09:00' },
+  { id: 'sched-4', name: 'Patroli 4', patrolNumber: 4, startTime: '09:00', endTime: '12:00' },
+  { id: 'sched-5', name: 'Patroli 5', patrolNumber: 5, startTime: '12:00', endTime: '15:00' },
+  { id: 'sched-6', name: 'Patroli 6', patrolNumber: 6, startTime: '15:00', endTime: '18:00' },
+  { id: 'sched-7', name: 'Patroli 7', patrolNumber: 7, startTime: '18:00', endTime: '21:00' },
+  { id: 'sched-8', name: 'Patroli 8', patrolNumber: 8, startTime: '21:00', endTime: '00:00' },
 ];
 
 // Database UUID to Floor code mapping (Includes Production DB UUIDs & Legacy UUIDs)
@@ -720,6 +721,7 @@ export function getRoomsByFloor(floorId: string): Room[] {
 
   return rooms
     .filter(r => {
+      if (r.isActive === false) return false;
       // If floor code is known, guarantee room matches floor code prefix (e.g. L1-01 -> L1, P4-01 -> P4)
       if (targetCode && r.code) {
         const roomPrefix = r.code.split('-')[0].toUpperCase();
@@ -860,10 +862,14 @@ export function isRoomChecked(
     const offMatch = offlineChecks.some((c: any) => {
       if (!c) return false;
 
-      // Session isolation: Allow checks if either ID is an offline session placeholder
+      // Session isolation: Allow match if IDs match, or if an offline session migrated to a real DB UUID
       if (c.sessionId && currentSessionId && c.sessionId !== currentSessionId) {
         const isOffA = String(c.sessionId).startsWith('offline-') || c.sessionId === 'session-active';
         const isOffB = String(currentSessionId).startsWith('offline-') || currentSessionId === 'session-active';
+        // Two DIFFERENT offline session IDs must NOT bleed into each other!
+        if (isOffA && isOffB) {
+          return false;
+        }
         if (!isOffA && !isOffB) {
           return false;
         }

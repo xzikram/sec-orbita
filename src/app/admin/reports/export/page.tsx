@@ -202,9 +202,9 @@ export default function ExportReportPage() {
   const [complianceLoading, setComplianceLoading] = useState(false);
   const [rankingLoading, setRankingLoading] = useState(false);
 
-  // Default date to today
+  // Default date to today in Asia/Makassar (WITA)
   useEffect(() => {
-    setDate(new Date().toISOString().split('T')[0]);
+    setDate(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date()));
   }, []);
 
   useEffect(() => {
@@ -266,14 +266,14 @@ export default function ExportReportPage() {
     window.open(url, '_blank');
   };
 
-  // Filter checks and sessions by shift
+  // Filter checks and sessions by hospital 2-shift model (Shift Pagi 07:00-19:00, Shift Malam 19:00-07:00)
   const filteredSessions = (data?.sessions || []).filter(s => {
     if (shiftFilter === 'all') return true;
     const shift = (s.shiftName || '').toLowerCase();
-    const sched = (s.scheduleName || '').toLowerCase();
-    if (shiftFilter === 'pagi') return shift.includes('pagi') || sched.includes('pagi') || (s.startTime >= '06:00' && s.startTime < '14:00');
-    if (shiftFilter === 'siang') return shift.includes('siang') || sched.includes('siang') || (s.startTime >= '14:00' && s.startTime < '22:00');
-    if (shiftFilter === 'malam') return shift.includes('malam') || sched.includes('malam') || s.startTime >= '22:00' || s.startTime < '06:00';
+    const st = (s.startTime || '').replace('.', ':');
+    const isPagi = st >= '07:00' && st < '19:00';
+    if (shiftFilter === 'pagi') return shift.includes('pagi') || (st !== '—' && isPagi);
+    if (shiftFilter === 'malam') return shift.includes('malam') || (st !== '—' && !isPagi);
     return true;
   });
 
@@ -285,9 +285,9 @@ export default function ExportReportPage() {
     return `Bulanan • Periode ${data.summary.startDate} s/d ${data.summary.endDate}`;
   };
 
-  // Matrix schedules divided by shift
-  const pagiSchedules = (data?.matrix?.schedules || []).filter(s => s.patrolNumber <= 4);
-  const malamSchedules = (data?.matrix?.schedules || []).filter(s => s.patrolNumber > 4);
+  // Matrix schedules divided by actual hospital shift (Pagi 07:00-19:00 vs Malam 19:00-07:00)
+  const pagiSchedules = (data?.matrix?.schedules || []).filter(s => s.shiftCode === 'PAGI' || (s.startTime >= '07:00' && s.startTime < '19:00'));
+  const malamSchedules = (data?.matrix?.schedules || []).filter(s => s.shiftCode !== 'PAGI' && !(s.startTime >= '07:00' && s.startTime < '19:00'));
 
   // Filter matrix floors
   const filteredMatrixFloors = (data?.matrix?.floors || []).filter(fl => {
@@ -341,9 +341,8 @@ export default function ExportReportPage() {
               onChange={(e) => setShiftFilter(e.target.value as any)}
             >
               <option value="all">Semua Shift</option>
-              <option value="pagi">Shift Pagi (07:00 - 15:00)</option>
-              <option value="siang">Shift Siang (15:00 - 23:00)</option>
-              <option value="malam">Shift Malam (23:00 - 07:00)</option>
+              <option value="pagi">Shift Pagi (07:00 - 19:00)</option>
+              <option value="malam">Shift Malam (19:00 - 07:00)</option>
             </select>
           </div>
         ) : (

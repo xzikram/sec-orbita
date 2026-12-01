@@ -15,11 +15,12 @@ interface FloorQrScannerSheetProps {
   sessionFloor?: any;
   settings?: any;
   isAllRoomsChecked: boolean;
+  isEntirePatrolCompletedAfterScan?: boolean;
   nextFloor?: any;
   rooms?: any[];
   checks?: any[];
   onClose: () => void;
-  onScanSuccess: (verifiedFloorInfo: { name: string; code: string }) => void;
+  onScanSuccess: (verifiedFloorInfo: { name: string; code: string; sessionCompleted?: boolean }) => void;
 }
 
 export default function FloorQrScannerSheet({
@@ -28,6 +29,7 @@ export default function FloorQrScannerSheet({
   sessionFloor,
   settings = {},
   isAllRoomsChecked,
+  isEntirePatrolCompletedAfterScan = false,
   nextFloor,
   rooms = [],
   checks = [],
@@ -37,20 +39,18 @@ export default function FloorQrScannerSheet({
   const [scanState, setScanState] = useState<'scanning' | 'success' | 'error'>('scanning');
   const [errorMsg, setErrorMsg] = useState('Stiker barcode tidak sesuai.');
   const [isOfflineScan, setIsOfflineScan] = useState(false);
+  const [serverConfirmedComplete, setServerConfirmedComplete] = useState(false);
   const [verifiedFloorInfo, setVerifiedFloorInfo] = useState<{ name: string; code: string } | null>(null);
   const [showManualInput, setShowManualInput] = useState(false);
   const [manualToken, setManualToken] = useState('');
   const [submittingManual, setSubmittingManual] = useState(false);
   const [showWaModal, setShowWaModal] = useState(false);
 
-  // Handle hardware / browser Back button (PopState)
   useEffect(() => {
     window.history.pushState({ modal: 'qr-scanner' }, '');
-
     const handlePopState = () => {
       onClose();
     };
-
     window.addEventListener('popstate', handlePopState);
     return () => {
       window.removeEventListener('popstate', handlePopState);
@@ -76,65 +76,103 @@ export default function FloorQrScannerSheet({
       return;
     }
 
-    const qrScanMode = settings.qr_scan_mode || 'session';
+    const qrScanMode = settings.qr_scan_mode || 'per_floor';
     if (qrScanMode === 'per_floor' && !isFloorMatch) {
       setScanState('error');
-      setErrorMsg(`Mode verifikasi tiap lantai aktif. Anda harus scan stiker barcode ${floor?.name || targetFloorCode} (QR yang di-scan milik ${matchedOfficial?.floorName || 'lantai lain'}).`);
+      setErrorMsg(`Mode verifikasi tiap lantai aktif. Silakan scan stiker barcode ${floor?.name || targetFloorCode} (QR yang di-scan milik ${matchedOfficial?.floorName || 'lantai lain'}).`);
       return;
     }
 
     const verifiedCode = matchedOfficial ? matchedOfficial.floorCode : targetFloorCode;
     const verifiedName = matchedOfficial ? matchedOfficial.floorName : (floor?.name || `Lantai ${targetFloorCode}`);
-    const verifiedInfo = { name: verifiedName, code: verifiedCode };
-    setVerifiedFloorInfo(verifiedInfo);
+    setVerifiedFloorInfo({ name: verifiedName, code: verifiedCode });
 
     const sfId = sessionFloor?.id || (floor ? `sf-${String(floor.code).toLowerCase()}` : 'sf-active');
+    let syncedDirectOnline = false;
+    let sessionDoneServer = false;
 
-    // 1. Immediately save scan record to IndexedDB (100% Offline Resilience)
-    try {
-      await saveOfflineQrScan({
-        id: `qr-scan-${Date.now()}-${verifiedCode}`,
-        sessionFloorId: sfId,
-        floorCode: verifiedCode,
-        qrToken: tokenValue,
-        scannedAt: new Date().toISOString(),
-      });
-    } catch (dbErr) {
-      console.warn('Save offline QR scan notice:', dbErr);
+    // 1. Fast direct online validation if online (supports QR at START, MIDDLE, or END!)
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        const res = await fetch('/api/patrol/qr-validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionFloorId: sfId,
+            floorCode: verifiedCode,
+            qrToken: tokenValue,
+          }),
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          syncedDirectOnline = true;
+          if (data?.sessionCompleted) {
+            sessionDoneServer = true;
+            setServerConfirmedComplete(true);
+          }
+        }
+      } catch {
+        syncedDirectOnline = false;
+      }
     }
 
-    // 2. Mark floor completed & QR validated in cached active session in localStorage
+    // 2. If offline or direct request timed out, save to IndexedDB for background sync
+    if (!syncedDirectOnline) {
+      try {
+        await saveOfflineQrScan({
+          id: `qr-scan-${Date.now()}-${verifiedCode}`,
+          sessionFloorId: sfId,
+          floorCode: verifiedCode,
+          qrToken: tokenValue,
+          scannedAt: new Date().toISOString(),
+        });
+      } catch (dbErr) {
+        console.warn('Save offline QR scan notice:', dbErr);
+      }
+    }
+
+    // 3. Update cached active session in localStorage accurately (QR anytime: start, middle, or end)
     try {
       const cached = localStorage.getItem('cached-active-session');
       if (cached) {
         const sess = JSON.parse(cached);
         if (Array.isArray(sess.sessionFloors)) {
+          const nowIso = new Date().toISOString();
           const curSf = sess.sessionFloors.find((f: any) =>
             f.floorCodeSnapshot === targetFloorCode || f.id === sfId || f.floorId === floor?.id || f.floor?.code === targetFloorCode
           );
           if (curSf) {
+            curSf.qrValidated = true;
+            curSf.qrScannedAt = nowIso;
+            curSf.qrTokenUsed = tokenValue;
             if (isAllRoomsChecked) {
               curSf.status = 'completed';
-              curSf.completedAt = new Date().toISOString();
+              curSf.completedAt = curSf.completedAt || nowIso;
             } else if (curSf.status !== 'completed') {
               curSf.status = 'in_progress';
             }
-            curSf.qrValidated = true;
-            curSf.qrScannedAt = new Date().toISOString();
-            curSf.qrTokenUsed = tokenValue;
           }
 
           const verifiedSf = sess.sessionFloors.find((f: any) =>
             f.floorCodeSnapshot === verifiedCode || f.floor?.code === verifiedCode
           );
-          if (verifiedSf) {
+          if (verifiedSf && verifiedSf !== curSf) {
             verifiedSf.qrValidated = true;
-            verifiedSf.qrScannedAt = new Date().toISOString();
+            verifiedSf.qrScannedAt = nowIso;
             verifiedSf.qrTokenUsed = tokenValue;
-            if (isAllRoomsChecked) {
+            if (isAllRoomsChecked && verifiedCode.toUpperCase() === String(targetFloorCode).toUpperCase()) {
               verifiedSf.status = 'completed';
-              verifiedSf.completedAt = verifiedSf.completedAt || new Date().toISOString();
+              verifiedSf.completedAt = verifiedSf.completedAt || nowIso;
             }
+          }
+
+          if (sessionDoneServer) {
+            sess.status = 'completed';
+            sess.completedAt = sess.completedAt || nowIso;
           }
 
           localStorage.setItem('cached-active-session', JSON.stringify(sess));
@@ -144,21 +182,19 @@ export default function FloorQrScannerSheet({
 
     try { localStorage.removeItem('lastPatrolState'); } catch {}
 
-    const isCurrentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-    setIsOfflineScan(isCurrentlyOffline);
+    setIsOfflineScan(!syncedDirectOnline);
     setScanState('success');
 
-    // Background sync
-    (async () => {
-      try {
-        const syncRes = await syncOfflineData();
-        if (syncRes.qrScansSynced > 0) {
-          setIsOfflineScan(false);
-        }
-      } catch {}
-    })();
+    if (!syncedDirectOnline && typeof navigator !== 'undefined' && navigator.onLine) {
+      syncOfflineData()
+        .then((syncRes) => {
+          if (syncRes.qrScansSynced > 0) setIsOfflineScan(false);
+          if (syncRes.sessionCompleted) setServerConfirmedComplete(true);
+        })
+        .catch(() => {});
+    }
 
-    onScanSuccess(verifiedInfo);
+    onScanSuccess({ name: verifiedName, code: verifiedCode, sessionCompleted: sessionDoneServer });
   };
 
   const handleManualSubmit = async (e: React.FormEvent) => {
@@ -169,7 +205,8 @@ export default function FloorQrScannerSheet({
     setSubmittingManual(false);
   };
 
-  // SUCCESS SCREEN
+  const canGoToSummary = isAllRoomsChecked && (isEntirePatrolCompletedAfterScan || serverConfirmedComplete);
+
   if (scanState === 'success') {
     return (
       <div className="page-content" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '24px 16px' }}>
@@ -179,21 +216,21 @@ export default function FloorQrScannerSheet({
               <polyline points="20 6 9 17 4 12" />
             </svg>
           </div>
-          <h2 className={styles.resultTitle} style={{ fontSize: '22px', fontWeight: 800, marginBottom: '6px' }}>Verifikasi Berhasil!</h2>
-          <p className={styles.resultText} style={{ fontWeight: 800, color: 'var(--color-success-700)', fontSize: '15px', marginBottom: '4px' }}>
-            📍 Terverifikasi di {verifiedFloorInfo?.name || floor?.name}
+          <h2 className={styles.resultTitle} style={{ fontSize: '22px', fontWeight: 800, marginBottom: '6px' }}>Barcode Terverifikasi!</h2>
+          <p className={styles.resultText} style={{ fontWeight: 800, color: 'var(--color-success-600)', fontSize: '15px', marginBottom: '4px' }}>
+            📍 {verifiedFloorInfo?.name || floor?.name}
           </p>
-          <p style={{ fontSize: '12.5px', color: 'var(--text-secondary)', maxWidth: '340px', margin: '0 auto 12px', lineHeight: 1.4 }}>
-            {settings.qr_scan_mode === 'per_floor'
-              ? `Pemeriksaan dan barcode ${verifiedFloorInfo?.name || floor?.name} berhasil diverifikasi.`
-              : `Kehadiran fisik sesi ini telah sah tervalidasi di RS Mata JEC ORBITA.`}
+          <p style={{ fontSize: '12.5px', color: 'var(--text-secondary)', maxWidth: '340px', margin: '0 auto 12px', lineHeight: 1.45 }}>
+            {isAllRoomsChecked
+              ? `Barcode dan seluruh ruangan di ${verifiedFloorInfo?.name || floor?.name} telah lengkap diperiksa.`
+              : `Barcode lantai telah tersimpan! Silakan lanjut periksa ruangan di ${verifiedFloorInfo?.name || floor?.name} — lantai otomatis selesai saat ruangan terakhir difoto.`}
           </p>
 
           <div className={styles.resultMeta} style={{ display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'center', marginBottom: '20px' }}>
             {isOfflineScan ? (
-              <span className="badge badge-warning badge-lg">⚡ QR Tervalidasi Fisik (Mode Offline)</span>
+              <span className="badge badge-warning badge-lg">⚡ QR Tersimpan Lokal (Auto-Sync)</span>
             ) : (
-              <span className="badge badge-success badge-lg">✓ Kehadiran Fisik Tervalidasi</span>
+              <span className="badge badge-success badge-lg">✓ Tersinkron ke Server</span>
             )}
           </div>
 
@@ -242,7 +279,7 @@ export default function FloorQrScannerSheet({
               >
                 Lanjut ke {nextFloor.name} →
               </button>
-            ) : (
+            ) : canGoToSummary ? (
               <button
                 type="button"
                 className="btn btn-primary btn-lg"
@@ -251,7 +288,18 @@ export default function FloorQrScannerSheet({
                   window.location.href = '/security/patrol/summary';
                 }}
               >
-                Lihat Ringkasan Patroli →
+                🎉 Lihat Ringkasan Patroli →
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary btn-lg"
+                style={{ width: '100%', borderRadius: '12px', fontWeight: 700 }}
+                onClick={() => {
+                  window.location.href = '/security/patrol';
+                }}
+              >
+                ← Kembali ke Daftar Lantai Patroli
               </button>
             )}
 
@@ -280,7 +328,6 @@ export default function FloorQrScannerSheet({
     );
   }
 
-  // ERROR SCREEN
   if (scanState === 'error') {
     return (
       <div className="page-content" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '24px 16px' }}>
@@ -324,7 +371,6 @@ export default function FloorQrScannerSheet({
     );
   }
 
-  // SCANNING SCREEN
   return (
     <div className="page-content" style={{ paddingBottom: '32px' }}>
       <div className={styles.header} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
@@ -334,7 +380,7 @@ export default function FloorQrScannerSheet({
             className="btn btn-ghost btn-icon"
             onClick={onClose}
             aria-label="Kembali"
-            style={{ width: '38px', height: '38px', borderRadius: '12px', border: '1.5px solid var(--border-light, #e2e8f0)', background: '#fff' }}
+            style={{ width: '38px', height: '38px', borderRadius: '12px', border: '1.5px solid var(--border-color)', background: 'var(--bg-card)', color: 'var(--text-primary)' }}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
               <polyline points="15 18 9 12 15 6" />
@@ -370,7 +416,6 @@ export default function FloorQrScannerSheet({
           hideHeader={true}
         />
 
-        {/* Manual Input Fallback */}
         <div style={{ marginTop: '16px', textAlign: 'center' }}>
           {!showManualInput ? (
             <button
@@ -382,7 +427,7 @@ export default function FloorQrScannerSheet({
               Stiker rusak / buram? Masukkan kode token manual
             </button>
           ) : (
-            <form onSubmit={handleManualSubmit} style={{ background: '#f8fafc', padding: '12px', borderRadius: '12px', border: '1px solid #e2e8f0', marginTop: '10px' }}>
+            <form onSubmit={handleManualSubmit} style={{ background: 'var(--bg-card)', padding: '12px', borderRadius: '12px', border: '1px solid var(--border-color)', marginTop: '10px' }}>
               <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: '6px', color: 'var(--text-primary)' }}>
                 Input Kode Barcode Fisik:
               </div>
@@ -392,7 +437,7 @@ export default function FloorQrScannerSheet({
                   placeholder="Contoh: QR-SB-2024 atau token"
                   value={manualToken}
                   onChange={(e) => setManualToken(e.target.value)}
-                  style={{ flex: 1, padding: '8px 12px', fontSize: '13px', borderRadius: '8px', border: '1px solid #cbd5e1' }}
+                  style={{ flex: 1, padding: '8px 12px', fontSize: '13px', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
                   autoFocus
                 />
                 <button

@@ -8,6 +8,7 @@ import ConnectionStatus from '@/components/ConnectionStatus';
 import { getRealtimeShift, ShiftInfo } from '@/lib/shifts';
 import { reportClientError, flushQueuedSystemErrors } from '@/lib/error-reporter';
 import { fetchAndCacheSettings } from '@/lib/settings-client';
+import { ensureFreshPatrolCatalog } from '@/lib/offline-cache';
 import { syncOfflineData } from '@/lib/sync';
 import { getOfflineCount } from '@/lib/db';
 import styles from './security.module.css';
@@ -21,7 +22,14 @@ interface LayoutUser {
   activeShift?: ShiftInfo | null;
 }
 
-const navItems = [
+interface NavItem {
+  path: string;
+  label: string;
+  icon: React.ReactNode;
+  isExternal?: boolean;
+}
+
+const navItems: NavItem[] = [
   {
     path: '/security/dashboard',
     label: 'Beranda',
@@ -49,6 +57,20 @@ const navItems = [
     icon: (
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+      </svg>
+    ),
+  },
+  {
+    path: '/ht/',
+    label: 'HT Digital',
+    isExternal: true,
+    icon: (
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9" />
+        <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+        <circle cx="12" cy="12" r="2" />
+        <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5" />
+        <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19" />
       </svg>
     ),
   },
@@ -81,13 +103,10 @@ export default function SecurityLayout({
 }) {
   const pathname = usePathname();
   const [currentUser, setCurrentUser] = useState<LayoutUser | null>(null);
-  const [liveShift, setLiveShift] = useState<ShiftInfo>(() => getRealtimeShift());
+  const [, setLiveShift] = useState<ShiftInfo>(() => getRealtimeShift());
   const [darkMode, setDarkMode] = useState(false);
-  const [isOnline, setIsOnline] = useState(true);
-  const [offlineCount, setOfflineCount] = useState(0);
 
   useEffect(() => {
-    // Load dark mode preference or auto-detect from current real-time shift
     const savedTheme = localStorage.getItem('theme');
     if (savedTheme === 'dark') {
       setDarkMode(true);
@@ -100,61 +119,60 @@ export default function SecurityLayout({
       }
     }
 
-    // Real-time shift update interval (updates dynamically as clock ticks)
     const updateShiftTimer = () => {
       setLiveShift(getRealtimeShift());
     };
     updateShiftTimer();
     const shiftInterval = setInterval(updateShiftTimer, 10000);
 
-    // Online/offline listeners with auto-sync on Wi-Fi reconnect
+    const checkOfflineAndCatalog = async () => {
+      try {
+        const counts = await getOfflineCount();
+        const total = counts.checks + counts.findings + (counts.qrScans || 0);
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+          if (total > 0) {
+            syncOfflineData().catch(() => {});
+          }
+          // Live-sync master rooms, floors, checklists, and settings from Dashboard
+          ensureFreshPatrolCatalog().catch(() => {});
+        }
+      } catch { /* ignore */ }
+    };
+
     const handleOnline = async () => {
-      setIsOnline(true);
       try {
         flushQueuedSystemErrors().catch(() => {});
         fetchAndCacheSettings().catch(() => {});
+        ensureFreshPatrolCatalog(true).catch(() => {});
         await syncOfflineData();
-        checkOffline();
       } catch (err) {
         console.warn('Auto-sync on Wi-Fi reconnect:', err);
       }
     };
-    const handleOffline = () => setIsOnline(false);
-    setIsOnline(navigator.onLine);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
 
-    // Initial background flush of queued errors and settings sync
+    window.addEventListener('online', handleOnline);
+
     flushQueuedSystemErrors().catch(() => {});
     fetchAndCacheSettings().catch(() => {});
+    ensureFreshPatrolCatalog().catch(() => {});
+    checkOfflineAndCatalog();
 
-    // Check offline data count and auto-sync if online
-    const checkOffline = async () => {
-      try {
-        const counts = await getOfflineCount();
-        const total = counts.checks + counts.findings + (counts.qrScans || 0);
-        setOfflineCount(total);
-        if (typeof navigator !== 'undefined' && navigator.onLine && total > 0) {
-          syncOfflineData().catch(() => {});
-        }
-      } catch { /* ignore */ }
-    };
-    checkOffline();
-    const offlineInterval = setInterval(checkOffline, 20000);
+    const offlineInterval = setInterval(checkOfflineAndCatalog, 25000);
 
     const handleSyncComplete = () => {
-      checkOffline();
+      checkOfflineAndCatalog();
     };
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        checkOffline();
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        fetchAndCacheSettings().catch(() => {});
+        ensureFreshPatrolCatalog().catch(() => {});
+        checkOfflineAndCatalog();
       }
     };
 
     window.addEventListener('offline-sync-complete', handleSyncComplete);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    // Instant user from local cache (offline resilient)
     const cachedUser = localStorage.getItem('cached-user');
     if (cachedUser) {
       try {
@@ -184,8 +202,6 @@ export default function SecurityLayout({
       })
       .catch(() => {});
 
-
-    // Global uncaught error listener to send errors to IT/Admin
     const handleGlobalError = (event: ErrorEvent) => {
       try {
         const errorMsg = event.message || 'Window Error';
@@ -241,7 +257,6 @@ export default function SecurityLayout({
 
     return () => {
       window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
       window.removeEventListener('offline-sync-complete', handleSyncComplete);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('error', handleGlobalError);
@@ -250,7 +265,6 @@ export default function SecurityLayout({
       clearInterval(shiftInterval);
     };
   }, []);
-
 
   const user = currentUser;
 
@@ -273,17 +287,15 @@ export default function SecurityLayout({
 
   return (
     <div className="mobile-shell">
-      {/* Header */}
       <header className="app-header">
         <div className={styles.headerTop}>
           <div className={styles.headerBrand}>
             <div className={styles.headerLogo}>
-              <img 
-                src="/logo-jec.png" 
-                alt="Logo JEC ORBITA" 
+              <img
+                src="/logo-jec.png"
+                alt="Logo JEC ORBITA"
                 style={{ height: '24px', width: 'auto', objectFit: 'contain' }}
                 onError={(e) => {
-                  // Graceful fallback if image fails offline
                   e.currentTarget.style.display = 'none';
                   const parent = e.currentTarget.parentElement;
                   if (parent && !parent.querySelector('.logo-text-fallback')) {
@@ -317,33 +329,43 @@ export default function SecurityLayout({
         </div>
       </header>
 
-      {/* Page Content */}
       <div className="page-container" style={{ paddingTop: '0px', paddingBottom: '0px' }}>
         <SyncStatus />
         {children}
       </div>
 
-      {/* Bottom Navigation */}
       <nav className="bottom-nav" id="bottom-nav">
-        {navItems.map((item) => (
-          <Link
-            key={item.path}
-            href={item.path}
-            className={`bottom-nav-item ${isNavActive(item.path) ? 'active' : ''}`}
-            id={`nav-${item.label.toLowerCase()}`}
-            onClick={(e) => {
-              if (typeof window !== 'undefined' && !navigator.onLine) {
-                e.preventDefault();
-                window.location.href = item.path;
-              } else if (typeof window !== 'undefined') {
-                window.dispatchEvent(new CustomEvent('sec-nav-refresh', { detail: { path: item.path } }));
-              }
-            }}
-          >
-            <span className="bottom-nav-icon">{item.icon}</span>
-            <span>{item.label}</span>
-          </Link>
-        ))}
+        {navItems.map((item) =>
+          item.isExternal ? (
+            <a
+              key={item.path}
+              href={item.path}
+              className={`bottom-nav-item ${isNavActive(item.path) ? 'active' : ''}`}
+              id={`nav-${item.label.toLowerCase().replace(/\s+/g, '-')}`}
+            >
+              <span className="bottom-nav-icon">{item.icon}</span>
+              <span>{item.label}</span>
+            </a>
+          ) : (
+            <Link
+              key={item.path}
+              href={item.path}
+              className={`bottom-nav-item ${isNavActive(item.path) ? 'active' : ''}`}
+              id={`nav-${item.label.toLowerCase()}`}
+              onClick={(e) => {
+                if (typeof window !== 'undefined' && !navigator.onLine) {
+                  e.preventDefault();
+                  window.location.href = item.path;
+                } else if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('sec-nav-refresh', { detail: { path: item.path } }));
+                }
+              }}
+            >
+              <span className="bottom-nav-icon">{item.icon}</span>
+              <span>{item.label}</span>
+            </Link>
+          )
+        )}
       </nav>
     </div>
   );

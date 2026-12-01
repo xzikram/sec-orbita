@@ -104,11 +104,22 @@ export default function RoomInspectionSheet({
     }
   }, [initialRoom.id]);
 
-  // Handle hardware / browser Back button (PopState)
+  const isCapturingRef = useRef(false);
+  useEffect(() => {
+    isCapturingRef.current = isCapturing;
+  }, [isCapturing]);
+
+  // Handle hardware / browser Back button (PopState):
+  // If camera is open, close ONLY the camera so officer doesn't lose filled checklist!
   useEffect(() => {
     window.history.pushState({ modal: 'room-inspect' }, '');
 
     const handlePopState = () => {
+      if (isCapturingRef.current) {
+        setIsCapturing(false);
+        window.history.pushState({ modal: 'room-inspect' }, '');
+        return;
+      }
       onClose();
     };
 
@@ -407,7 +418,7 @@ export default function RoomInspectionSheet({
         console.warn('Local session state update notice:', cacheErr);
       }
 
-      // Calculate next room
+      // Calculate next room & floor completion (supporting QR scanned at START, MIDDLE, or END!)
       const updatedCheckedSet = new Set(checkedCodes);
       updatedCheckedSet.add(currentRoom.code);
 
@@ -419,8 +430,37 @@ export default function RoomInspectionSheet({
         activeFloorRooms.find(r => !updatedCheckedSet.has(r.code) && r.id !== currentRoom.id) ||
         null;
 
-      const isCompleted = activeFloorRooms.length > 0 && updatedCheckedSet.size >= activeFloorRooms.length;
-      setIsFloorNowFullyChecked(isCompleted);
+      const isAllRoomsDone = activeFloorRooms.length > 0 && updatedCheckedSet.size >= activeFloorRooms.length;
+      const isRequireQr = settings?.require_qr !== 'false';
+      const qrScanMode = settings?.qr_scan_mode || 'per_floor';
+      const floorQrAlreadyScanned = Boolean(
+        !isRequireQr ||
+        sessionFloor?.qrValidated ||
+        (qrScanMode !== 'per_floor' && session?.sessionFloors?.some((f: any) => f.qrValidated))
+      );
+
+      // If all rooms are now checked AND QR was already scanned earlier (at start or middle),
+      // immediately promote floor status to 'completed' in cached-active-session!
+      if (isAllRoomsDone && floorQrAlreadyScanned) {
+        try {
+          const cachedRaw = localStorage.getItem('cached-active-session');
+          if (cachedRaw) {
+            const sess = JSON.parse(cachedRaw);
+            if (Array.isArray(sess.sessionFloors)) {
+              const sf = sess.sessionFloors.find((f: any) =>
+                f.id === sessionFloorId || f.floorId === currentRoom.floorId || (floor && f.floorCodeSnapshot === floor.code)
+              );
+              if (sf) {
+                sf.status = 'completed';
+                sf.completedAt = sf.completedAt || new Date().toISOString();
+                localStorage.setItem('cached-active-session', JSON.stringify(sess));
+              }
+            }
+          }
+        } catch {}
+      }
+
+      setIsFloorNowFullyChecked(isAllRoomsDone);
       setLastSavedNextRoom(nextUnchecked);
       setSyncMode(result.mode);
       setShowSuccess(true);
@@ -437,7 +477,7 @@ export default function RoomInspectionSheet({
         },
         currentRoom,
         nextUnchecked,
-        isCompleted
+        isAllRoomsDone
       );
     } catch (err: any) {
       console.error('Submit room check error:', err);
@@ -494,21 +534,33 @@ export default function RoomInspectionSheet({
                 Lanjut ke: {lastSavedNextRoom.name} →
               </button>
             ) : isFloorNowFullyChecked ? (
-              <button
-                type="button"
-                className="btn btn-success btn-lg"
-                style={{ width: '100%', padding: '14px', fontSize: '15px', fontWeight: 800, borderRadius: '12px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
-                onClick={() => {
-                  if (onStartFloorQrScan) {
-                    onStartFloorQrScan();
-                  } else {
-                    onClose();
-                  }
-                }}
-              >
-                <span>📱</span>
-                <span>Scan Barcode Lantai Sekarang →</span>
-              </button>
+              (settings?.require_qr === 'false' || sessionFloor?.qrValidated || (settings?.qr_scan_mode && settings.qr_scan_mode !== 'per_floor' && session?.sessionFloors?.some((f: any) => f.qrValidated))) ? (
+                <button
+                  type="button"
+                  className="btn btn-success btn-lg"
+                  style={{ width: '100%', padding: '14px', fontSize: '15px', fontWeight: 800, borderRadius: '12px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+                  onClick={onClose}
+                >
+                  <span>🎉</span>
+                  <span>Lantai Selesai! Kembali ke Rute Lantai →</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-success btn-lg"
+                  style={{ width: '100%', padding: '14px', fontSize: '15px', fontWeight: 800, borderRadius: '12px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+                  onClick={() => {
+                    if (onStartFloorQrScan) {
+                      onStartFloorQrScan();
+                    } else {
+                      onClose();
+                    }
+                  }}
+                >
+                  <span>📱</span>
+                  <span>Scan Barcode Lantai Sekarang →</span>
+                </button>
+              )
             ) : null}
 
             <button

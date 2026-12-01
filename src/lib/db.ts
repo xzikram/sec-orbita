@@ -177,12 +177,17 @@ export async function cacheMasterPatrolData(floorsData: any[]): Promise<{ floors
             patrolOrder: r.patrolOrder ?? 0,
             hasAc: r.hasAc !== false,
             hasLight: r.hasLight !== false,
+            hasMusic: Boolean(r.hasMusic),
             photoGuide: r.photoGuide || `Periksa ruangan ${r.name}`,
             checklistTemplateId: r.checklistTemplateId || r.checklistTemplate?.id || null,
             checklistTemplate: r.checklistTemplate || null,
             isActive: r.isActive !== false,
           };
-          roomStore.put(roomRecord);
+          if (roomRecord.isActive) {
+            roomStore.put(roomRecord);
+          } else {
+            totalRooms--;
+          }
         }
       }
     }

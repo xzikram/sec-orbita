@@ -185,7 +185,8 @@ export default function FloorDetailPage({
         };
 
         let loadedFromLocal = false;
-        const savedCodesStr = localStorage.getItem(`patrol-order-codes-${empId}-${targetFloorCode}`) || localStorage.getItem(`patrol-order-codes-guest-${targetFloorCode}`);
+        const savedCodesKey = `patrol-order-codes-${empId}-${targetFloorCode}`;
+        const savedCodesStr = localStorage.getItem(savedCodesKey) || (empId === 'guest' ? localStorage.getItem(`patrol-order-codes-guest-${targetFloorCode}`) : null);
         if (savedCodesStr) {
           try {
             const savedCodes = JSON.parse(savedCodesStr) as string[];
@@ -298,7 +299,65 @@ export default function FloorDetailPage({
       }
     }
     loadData();
-    return () => clearTimeout(safetyTimer);
+
+    // Live Dashboard-to-HP sync listener: updates rooms immediately when PJ/Admin edits Master Ruangan,
+    // while strictly preserving this officer's personal room order!
+    const handleCatalogUpdated = (ev: any) => {
+      const updatedFloors = ev?.detail?.floors;
+      if (!Array.isArray(updatedFloors)) return;
+      setCachedFloorsList(updatedFloors);
+
+      const matched = updatedFloors.find((f: any) =>
+        matchFloor ? matchFloor(f, id) : (
+          String(f.id).toLowerCase() === String(id).toLowerCase() ||
+          String(f.code || '').toLowerCase() === String(id).toLowerCase()
+        )
+      );
+      if (matched && Array.isArray(matched.rooms)) {
+        setDbFloor(matched);
+        const freshRooms = matched.rooms.filter((r: any) => r.isActive !== false);
+        setDefaultFloorRooms(freshRooms);
+
+        let empId = 'guest';
+        try {
+          const cu = JSON.parse(localStorage.getItem('cached-user') || '{}');
+          if (cu?.employeeId) empId = cu.employeeId;
+        } catch {}
+        const fCode = String(matched.code || '').toUpperCase().trim();
+        const savedStr = localStorage.getItem(`patrol-order-codes-${empId}-${fCode}`);
+        if (savedStr) {
+          try {
+            const savedCodes = JSON.parse(savedStr) as string[];
+            if (Array.isArray(savedCodes) && savedCodes.length > 0) {
+              const ordered = [...freshRooms].sort((a: any, b: any) => {
+                const idxA = savedCodes.indexOf(String(a.code).toUpperCase());
+                const idxB = savedCodes.indexOf(String(b.code).toUpperCase());
+                if (idxA === -1 && idxB === -1) return (a.patrolOrder ?? 0) - (b.patrolOrder ?? 0);
+                if (idxA === -1) return 1;
+                if (idxB === -1) return -1;
+                return idxA - idxB;
+              });
+              setFloorRooms(ordered);
+              return;
+            }
+          } catch {}
+        }
+        setFloorRooms(freshRooms);
+      }
+    };
+
+    const handleSettingsUpdated = (ev: any) => {
+      if (ev?.detail) setSettings(ev.detail);
+    };
+
+    window.addEventListener('patrol-catalog-updated', handleCatalogUpdated);
+    window.addEventListener('patrol-settings-updated', handleSettingsUpdated);
+
+    return () => {
+      clearTimeout(safetyTimer);
+      window.removeEventListener('patrol-catalog-updated', handleCatalogUpdated);
+      window.removeEventListener('patrol-settings-updated', handleSettingsUpdated);
+    };
   }, [id]);
 
   useEffect(() => {
@@ -343,24 +402,26 @@ export default function FloorDetailPage({
     );
   });
 
-  // Combine online (DB) checks and offline checks for this floor by code snapshot
+  // Combine online (DB) checks and offline checks strictly for currently active rooms on this floor
+  const activeFloorCodes = new Set(floorRooms.map((r: Room) => r.code.toUpperCase()));
   const combinedCheckedSet = new Set<string>();
   floorRooms.forEach((r: Room) => {
     if (isRoomChecked(r, sessionFloor?.patrolChecks, offlineChecks, currentSession?.id)) {
-      combinedCheckedSet.add(r.code);
+      combinedCheckedSet.add(r.code.toUpperCase());
     }
   });
 
-  // Also include any checks registered in sessionFloor.patrolChecks for this floor
   if (Array.isArray(sessionFloor?.patrolChecks)) {
     sessionFloor.patrolChecks.forEach((c: any) => {
-      const cCode = c.roomCodeSnapshot;
-      if (cCode) combinedCheckedSet.add(cCode);
+      const cCode = String(c.roomCodeSnapshot || '').toUpperCase();
+      if (cCode && (activeFloorCodes.size === 0 || activeFloorCodes.has(cCode))) {
+        combinedCheckedSet.add(cCode);
+      }
     });
   }
 
   const isRequireQr = settings.require_qr !== 'false';
-  const qrScanMode = settings.qr_scan_mode || 'session';
+  const qrScanMode = settings.qr_scan_mode || 'per_floor';
   const thisFloorCode = String(floor?.code || sessionFloor?.floorCodeSnapshot || id).replace(/^floor-/, '').replace(/^sf-/, '').toUpperCase().trim();
 
   const hasThisFloorQr = Boolean(
@@ -377,14 +438,14 @@ export default function FloorDetailPage({
     qrScanMode === 'per_floor' ? hasThisFloorQr : (hasThisFloorQr || hasSessionQr)
   );
 
-  const isFloorCompleted = sessionFloor?.status === 'completed';
   const total = floorRooms.length;
-  const checked = isFloorCompleted ? Math.max(combinedCheckedSet.size, total) : combinedCheckedSet.size;
+  const isFloorCompleted = (total > 0 && combinedCheckedSet.size >= total && isFloorQrSatisfied) || (sessionFloor?.status === 'completed' && combinedCheckedSet.size >= total);
+  const checked = combinedCheckedSet.size;
   const boundedChecked = Math.min(checked, total);
-  const percent = total > 0 ? (isFloorCompleted ? 100 : Math.min(100, Math.round((boundedChecked / total) * 100))) : 0;
+  const percent = total > 0 ? Math.min(100, Math.round((boundedChecked / total) * 100)) : 0;
 
-  // Find next unchecked room by code snapshot
-  const nextRoom = isFloorCompleted ? null : floorRooms.find(r => !combinedCheckedSet.has(r.code));
+  // Find next unchecked room in the officer's personal order
+  const nextRoom = isFloorCompleted ? null : floorRooms.find(r => !combinedCheckedSet.has(r.code.toUpperCase()));
 
   const getProgressColor = () => {
     if (percent === 100) return 'progress-fill-success';
@@ -400,44 +461,30 @@ export default function FloorDetailPage({
   };
 
   const saveCustomOrder = (newList: Room[]) => {
-    const empId = currentUser?.employeeId || 'guest';
+    let empId = currentUser?.employeeId || 'guest';
+    if (empId === 'guest' && typeof window !== 'undefined') {
+      try {
+        const cu = JSON.parse(localStorage.getItem('cached-user') || '{}');
+        if (cu?.employeeId) empId = cu.employeeId;
+      } catch {}
+    }
     const targetFloorCode = String(floor?.code || dbFloor?.code || id).replace(/^floor-/, '').replace(/^sf-/, '').toUpperCase().trim();
     const roomCodes = newList.map(r => r.code.toUpperCase());
 
-    // 1. Save locally using room codes (permanent across sessions & catalog downloads)
+    // 1. Save strictly under THIS officer's employeeId (never pollute other officers' orders)
     localStorage.setItem(`patrol-order-codes-${empId}-${targetFloorCode}`, JSON.stringify(roomCodes));
-    localStorage.setItem(`patrol-order-codes-guest-${targetFloorCode}`, JSON.stringify(roomCodes));
     localStorage.setItem(`patrol-order-${empId}-${id}`, JSON.stringify(newList.map(r => r.id)));
 
-    // 2. Sync to database server if online for cross-device permanence
+    // 2. Sync personal preference to server if online
     if (typeof navigator !== 'undefined' && navigator.onLine) {
       fetch('/api/users/preferences/route-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ floorCode: targetFloorCode, roomCodes }),
-      }).catch(() => { });
+      }).catch(() => {});
     }
 
-    // 3. Immediately update IndexedDB master_rooms locally for 100% offline consistency
-    (async () => {
-      try {
-        const db = await openDB();
-        const tx = db.transaction(STORE_MASTER_ROOMS, 'readwrite');
-        const store = tx.objectStore(STORE_MASTER_ROOMS);
-        newList.forEach((r, idx) => {
-          const req = store.get(r.id);
-          req.onsuccess = () => {
-            if (req.result) {
-              const updated = { ...req.result, patrolOrder: idx + 1 };
-              store.put(updated);
-            }
-          };
-        });
-      } catch { }
-    })();
-
-    // 4. Visual feedback toast (Option A)
-    triggerToast('✓ Urutan tersimpan');
+    triggerToast('✓ Urutan personal tersimpan');
   };
 
   const resetToDefaultOrder = () => {
@@ -1171,12 +1218,23 @@ export default function FloorDetailPage({
                 ];
               });
 
+              try {
+                const cachedRaw = localStorage.getItem('cached-active-session');
+                if (cachedRaw) setSession(JSON.parse(cachedRaw));
+              } catch {}
+
               if (nextRoom) {
                 setInspectingRoom(nextRoom);
               } else if (isFloorDone) {
                 setInspectingRoom(null);
-                if (isRequireQr && !hasThisFloorQr) {
+                if (isRequireQr && !isFloorQrSatisfied) {
                   setIsScanningQr(true);
+                } else {
+                  markCurrentFloorCompletedInCache();
+                  try {
+                    const cachedRaw = localStorage.getItem('cached-active-session');
+                    if (cachedRaw) setSession(JSON.parse(cachedRaw));
+                  } catch {}
                 }
               }
             }}
@@ -1206,6 +1264,7 @@ export default function FloorDetailPage({
             sessionFloor={sessionFloor}
             settings={settings}
             isAllRoomsChecked={total > 0 && checked >= total}
+            isEntirePatrolCompletedAfterScan={!nextFloor && total > 0 && checked >= total}
             nextFloor={nextFloor}
             rooms={floorRooms}
             checks={[
@@ -1219,7 +1278,11 @@ export default function FloorDetailPage({
             onClose={() => setIsScanningQr(false)}
             onScanSuccess={() => {
               setHasSessionQr(true);
-              getOfflineQrScans().then(qrs => setOfflineQrs(qrs || [])).catch(() => { });
+              try {
+                const cachedRaw = localStorage.getItem('cached-active-session');
+                if (cachedRaw) setSession(JSON.parse(cachedRaw));
+              } catch {}
+              getOfflineQrScans().then(qrs => setOfflineQrs(qrs || [])).catch(() => {});
             }}
           />
         </div>

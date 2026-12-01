@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sec-patrol-v31';
+const CACHE_NAME = 'sec-patrol-v32';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/offline.html',
@@ -94,8 +94,13 @@ self.addEventListener('message', (event) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
 
-  // Don't intercept non-GET or API endpoints (API handled by data-client with IndexedDB fallback)
-  if (e.request.method !== 'GET' || url.pathname.startsWith('/api/')) {
+  // Don't intercept non-GET, API endpoints, Uploads, or HT Digital sub-app
+  if (
+    e.request.method !== 'GET' ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/uploads/') ||
+    url.pathname.startsWith('/ht')
+  ) {
     return;
   }
 
@@ -128,13 +133,9 @@ self.addEventListener('fetch', (e) => {
           if (response.status === 200) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then(cache => cache.put(e.request, clone));
-          } else if (response.status === 404 && url.pathname.endsWith('.js')) {
-            // Stale chunk from older build: return empty 200 JS module to prevent ChunkLoadError crash
-            return new Response('/* stale chunk handled by sw */', {
-              status: 200,
-              headers: { 'Content-Type': 'application/javascript; charset=utf-8' }
-            });
           }
+          // For 404 chunks after a new deploy, pass the genuine 404 back so RootLayout/ErrorBoundary
+          // triggers a clean one-time cache refresh instead of crashing Webpack with an empty module factory!
           return response;
         }).catch(() => {
           return caches.match(e.request);

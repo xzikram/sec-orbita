@@ -197,14 +197,14 @@ function getMakassarDateString(offsetDays = 0): string {
     }
   };
 
-  // Filter sessions by shift
+  // Filter sessions by hospital 2-shift model (Shift Pagi 07:00-19:00, Shift Malam 19:00-07:00)
   const filteredSessions = sessions.filter(s => {
     if (shiftFilter === 'all') return true;
     const shift = (s.shiftName || '').toLowerCase();
-    const sched = (s.scheduleName || '').toLowerCase();
-    if (shiftFilter === 'pagi') return shift.includes('pagi') || sched.includes('pagi') || (s.startTime >= '06:00' && s.startTime < '14:00');
-    if (shiftFilter === 'siang') return shift.includes('siang') || sched.includes('siang') || (s.startTime >= '14:00' && s.startTime < '22:00');
-    if (shiftFilter === 'malam') return shift.includes('malam') || sched.includes('malam') || s.startTime >= '22:00' || s.startTime < '06:00';
+    const st = (s.startTime || '').replace('.', ':');
+    const isPagi = st >= '07:00' && st < '19:00';
+    if (shiftFilter === 'pagi') return shift.includes('pagi') || (st !== '—' && isPagi);
+    if (shiftFilter === 'malam') return shift.includes('malam') || (st !== '—' && !isPagi);
     return true;
   });
 
@@ -265,9 +265,8 @@ function getMakassarDateString(offsetDays = 0): string {
             onChange={e => setShiftFilter(e.target.value as any)}
           >
             <option value="all">Semua Shift</option>
-            <option value="pagi">Shift Pagi (07:00 - 15:00)</option>
-            <option value="siang">Shift Siang (15:00 - 23:00)</option>
-            <option value="malam">Shift Malam (23:00 - 07:00)</option>
+            <option value="pagi">Shift Pagi (07:00 - 19:00)</option>
+            <option value="malam">Shift Malam (19:00 - 07:00)</option>
           </select>
 
           {/* Report Button */}

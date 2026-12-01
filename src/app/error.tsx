@@ -51,8 +51,9 @@ export default function GlobalErrorPage({
     } catch (e) {
       console.warn('Cache clearing error:', e);
     }
-    // Hard navigate directly to security dashboard with timestamp query
-    window.location.replace('/security/dashboard?v=' + Date.now());
+    // Reload current path cleanly so Admin, Supervisor, and Security each stay in their own portal!
+    const currentPath = typeof window !== 'undefined' ? (window.location.pathname || '/') : '/';
+    window.location.replace(currentPath + '?v=' + Date.now());
   };
 
   const handleGoToLogin = async () => {

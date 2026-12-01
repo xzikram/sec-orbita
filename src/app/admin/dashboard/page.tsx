@@ -93,7 +93,7 @@ export default function AdminDashboard() {
       case 'late':
         return <span className="badge badge-danger">Terlambat</span>;
       case 'incomplete':
-        return <span className="badge badge-neutral">Lebih Awal</span>;
+        return <span className="badge badge-neutral">Tidak Lengkap</span>;
       default:
         return <span className="badge badge-neutral">Menunggu</span>;
     }
@@ -198,8 +198,8 @@ export default function AdminDashboard() {
               <div className={styles.opsLabel}>Petugas Security</div>
               <div className={styles.opsVal}>{loading ? '-' : `${stats?.totalSecurityOfficers ?? 0} Petugas`}</div>
               <div className={styles.opsSub}>
-                <Link href="/security/leaderboard" style={{ color: 'var(--color-primary-600)', textDecoration: 'none', fontWeight: 600 }}>
-                  Lihat Leaderboard Tim →
+                <Link href="/admin/reports/export" style={{ color: 'var(--color-primary-600)', textDecoration: 'none', fontWeight: 600 }}>
+                  Lihat Peringkat Tim →
                 </Link>
               </div>
             </div>

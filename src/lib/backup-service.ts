@@ -403,22 +403,36 @@ export async function createFullBackup(reason: string = 'manual'): Promise<Backu
   };
 }
 
+function resolveSafeBackupTarget(backupRootDir: string, backupName: string): { cleanName: string; targetPath: string } {
+  const cleanName = String(backupName || '').trim();
+  if (!cleanName || cleanName.includes('..') || cleanName.includes('/') || cleanName.includes('\\') || !/^[a-zA-Z0-9_\-]+(\.tar\.gz)?$/.test(cleanName)) {
+    throw new Error('Nama berkas cadangan tidak valid atau ditolak demi keamanan sistem.');
+  }
+  const resolvedRoot = path.resolve(/*turbopackIgnore: true*/ backupRootDir);
+  const resolvedTarget = path.resolve(/*turbopackIgnore: true*/ resolvedRoot, cleanName);
+  if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+    throw new Error('Akses di luar direktori cadangan ditolak.');
+  }
+  return { cleanName, targetPath: resolvedTarget };
+}
+
 export async function restoreFullBackup(backupName: string): Promise<{ success: boolean; message: string }> {
   const rootDir = getAppRoot();
   const backupRootDir = path.join(/*turbopackIgnore: true*/ rootDir, 'backups');
-  let selectedBackupPath = path.join(/*turbopackIgnore: true*/ backupRootDir, backupName);
+  const { cleanName, targetPath: selectedBackupPath } = resolveSafeBackupTarget(backupRootDir, backupName);
 
   if (!fs.existsSync(selectedBackupPath)) {
-    throw new Error(`Berkas cadangan ${backupName} tidak ditemukan di server!`);
+    throw new Error(`Berkas cadangan ${cleanName} tidak ditemukan di server!`);
   }
 
-  // If it's a tar.gz file, extract it to a temporary directory
+  // If it's a tar.gz file, extract it safely via execFileSync (no shell interpolation!)
   let extractedPath = selectedBackupPath;
   let tempDirToClean: string | null = null;
-  if (backupName.endsWith('.tar.gz')) {
+  if (cleanName.endsWith('.tar.gz')) {
     const tempExtract = path.join(/*turbopackIgnore: true*/ backupRootDir, `temp_restore_${Date.now()}`);
     fs.mkdirSync(tempExtract, { recursive: true });
-    execSync(`tar -xzf "${selectedBackupPath}" -C "${tempExtract}"`);
+    const { execFileSync } = await import('child_process');
+    execFileSync('tar', ['-xzf', selectedBackupPath, '-C', tempExtract]);
     const children = fs.readdirSync(tempExtract);
     extractedPath = children.length > 0 ? path.join(/*turbopackIgnore: true*/ tempExtract, children[0]) : tempExtract;
     tempDirToClean = tempExtract;
@@ -509,11 +523,11 @@ export async function verifyBackupAuthorization(password: string, adminUserId?: 
 export async function deleteBackup(backupName: string): Promise<{ success: boolean; message: string }> {
   const rootDir = getAppRoot();
   const backupRootDir = path.join(/*turbopackIgnore: true*/ rootDir, 'backups');
-  const targetPath = path.join(/*turbopackIgnore: true*/ backupRootDir, backupName);
+  const { cleanName, targetPath } = resolveSafeBackupTarget(backupRootDir, backupName);
   const sidecarPath = `${targetPath}.json`;
 
   if (!fs.existsSync(targetPath)) {
-    throw new Error(`Berkas cadangan ${backupName} tidak ditemukan di server.`);
+    throw new Error(`Berkas cadangan ${cleanName} tidak ditemukan di server.`);
   }
 
   // 1. Hapus berkas utama / folder
@@ -531,16 +545,19 @@ export async function deleteBackup(backupName: string): Promise<{ success: boole
   }
 
   // 3. Jika ada folder uncompressed dengan nama yang sama, bersihkan juga
-  const uncompressedFolder = path.join(backupRootDir, backupName.replace('.tar.gz', ''));
-  if (fs.existsSync(uncompressedFolder) && fs.statSync(uncompressedFolder).isDirectory()) {
-    try {
-      fs.rmSync(uncompressedFolder, { recursive: true, force: true });
-    } catch {}
+  const baseFolderName = cleanName.replace(/\.tar\.gz$/, '');
+  if (baseFolderName && baseFolderName !== cleanName) {
+    const { targetPath: uncompressedFolder } = resolveSafeBackupTarget(backupRootDir, baseFolderName);
+    if (fs.existsSync(uncompressedFolder) && fs.statSync(uncompressedFolder).isDirectory()) {
+      try {
+        fs.rmSync(uncompressedFolder, { recursive: true, force: true });
+      } catch {}
+    }
   }
 
   return {
     success: true,
-    message: `Cadangan ${backupName} berhasil dihapus permanen dari server.`,
+    message: `Cadangan ${cleanName} berhasil dihapus permanen dari server.`,
   };
 }
 

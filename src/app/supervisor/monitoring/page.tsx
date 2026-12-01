@@ -32,7 +32,7 @@ export default function MonitoringPage() {
     try {
       if (!isBackground) {
         const [sessRes, floorRes] = await Promise.all([
-          fetch('/api/patrol/sessions'),
+          fetch('/api/patrol/sessions?summary=true'),
           fetch('/api/floors'),
         ]);
 
@@ -46,11 +46,18 @@ export default function MonitoringPage() {
           setFloors(Array.isArray(floorData) ? floorData : []);
         }
       } else {
-        // High efficiency: interval polling only fetches active patrol sessions
-        const sessRes = await fetch('/api/patrol/sessions');
+        // High efficiency: interval polling fetches lean summary + fresh room catalog
+        const [sessRes, floorRes] = await Promise.all([
+          fetch('/api/patrol/sessions?summary=true'),
+          fetch('/api/floors'),
+        ]);
         if (sessRes.ok) {
           const sessData = await sessRes.json();
           setSessions(Array.isArray(sessData) ? sessData : []);
+        }
+        if (floorRes.ok) {
+          const floorData = await floorRes.json();
+          setFloors(Array.isArray(floorData) ? floorData : []);
         }
       }
 

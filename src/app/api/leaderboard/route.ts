@@ -111,8 +111,15 @@ export async function GET(request: NextRequest) {
         }
       }
 
-      // Check achievements dynamically and award badges
-      const completedNightPatrols = user.patrolSessions.filter(s => s.status === 'completed' && s.patrolNumber >= 5).length;
+      // Check achievements dynamically and award badges (Shift Malam: 19:00 - 07:00 WITA)
+      const completedNightPatrols = user.patrolSessions.filter(s => {
+        if (s.status !== 'completed') return false;
+        if (s.startedAt) {
+          const h = parseInt(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Makassar', hour: '2-digit', hour12: false }).format(s.startedAt), 10);
+          return h >= 19 || h < 7;
+        }
+        return s.patrolNumber <= 2 || s.patrolNumber >= 7;
+      }).length;
       
       const hasFastSession = user.patrolSessions.some(s => {
         if (s.status === 'completed' && s.startedAt && s.completedAt) {

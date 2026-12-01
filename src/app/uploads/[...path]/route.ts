@@ -94,7 +94,7 @@ export async function GET(
       status: 200,
       headers: {
         'Content-Type': mimeTypes[ext] || 'image/jpeg',
-        'Cache-Control': 'public, max-age=86400',
+        'Cache-Control': 'private, max-age=86400',
         'X-Content-Type-Options': 'nosniff',
       },
     });

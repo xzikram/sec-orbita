@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
 import { rooms as mockRooms, floors as mockFloors } from '@/lib/dummy-data';
+import { getMakassarDayBoundsUtc } from '@/lib/shifts';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // GET /api/findings - List findings (with pagination)
 export async function GET(request: NextRequest) {
@@ -33,11 +36,11 @@ export async function GET(request: NextRequest) {
           include: {
             photos: {
               select: {
-                filePath: true
-              }
-            }
-          }
-        }
+                filePath: true,
+              },
+            },
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
       skip,
@@ -49,7 +52,7 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({ data: findings, total, page, limit, totalPages: Math.ceil(total / limit) });
 }
 
-// POST /api/findings - Create a finding
+// POST /api/findings - Create a finding (resilient against offline/dummy checkId & sessionId)
 export async function POST(request: NextRequest) {
   const auth = await getAuthUser();
   if (!auth || (auth.role !== 'security' && auth.role !== 'admin' && auth.role !== 'supervisor')) {
@@ -58,65 +61,97 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = await request.json();
+    const { dateStr, patrolDateUtc, startUtc } = getMakassarDayBoundsUtc();
 
-    // Generate finding number (using Asia/Makassar WITA date to prevent morning shift date rollbacks)
-    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date()).replace(/-/g, '');
-    const count = await prisma.finding.count({ where: { findingNumber: { startsWith: `FND-${today}` } } });
-    const findingNumber = `FND-${today}-${String(count + 1).padStart(3, '0')}`;
+    const todayCode = dateStr.replace(/-/g, '');
+    const count = await prisma.finding.count({ where: { findingNumber: { startsWith: `FND-${todayCode}` } } });
+    const findingNumber = `FND-${todayCode}-${String(count + 1).padStart(3, '0')}`;
 
-    let realCheckId = body.checkId || null;
-    let realSessionId = body.sessionId || null;
+    // 1. Resolve Room UUID safely
+    let realRoomId: string | null = body.roomId ? String(body.roomId) : null;
+    if (realRoomId && !UUID_REGEX.test(realRoomId)) {
+      const cleanCode = realRoomId.replace(/^room-/, '').toUpperCase();
+      const mockRoom = mockRooms.find(r => r.id === realRoomId || r.code.toUpperCase() === cleanCode);
+      const dbRoom = await prisma.room.findUnique({
+        where: { code: mockRoom ? mockRoom.code : cleanCode },
+      });
+      realRoomId = dbRoom ? dbRoom.id : null;
+    } else if (realRoomId) {
+      const exists = await prisma.room.findUnique({ where: { id: realRoomId }, select: { id: true } });
+      if (!exists) realRoomId = null;
+    }
 
-    const isCheckDummy = realCheckId && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(realCheckId) || realCheckId.startsWith('check-'));
-    const isSessionDummy = realSessionId && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(realSessionId) || realSessionId.startsWith('session-'));
+    // 2. Resolve Floor UUID safely
+    let realFloorId: string | null = body.floorId ? String(body.floorId) : null;
+    if (realFloorId && !UUID_REGEX.test(realFloorId)) {
+      const cleanFloorCode = realFloorId.replace(/^floor-/, '').replace(/^sf-/, '').toUpperCase();
+      const mockFloor = mockFloors.find(f => f.id === realFloorId || f.code.toUpperCase() === cleanFloorCode);
+      const dbFloor = await prisma.floor.findUnique({
+        where: { code: mockFloor ? mockFloor.code : cleanFloorCode },
+      });
+      realFloorId = dbFloor ? dbFloor.id : null;
+    } else if (realFloorId) {
+      const exists = await prisma.floor.findUnique({ where: { id: realFloorId }, select: { id: true } });
+      if (!exists) realFloorId = null;
+    }
 
-    let realRoomId = body.roomId || null;
-    const isRoomDummy = realRoomId && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(realRoomId) || realRoomId.startsWith('room-'));
-    if (isRoomDummy) {
-      const mockRoom = mockRooms.find(r => r.id === realRoomId);
-      if (mockRoom) {
-        const dbRoom = await prisma.room.findUnique({ where: { code: mockRoom.code } });
-        if (dbRoom) realRoomId = dbRoom.id;
+    if (!realFloorId && realRoomId) {
+      const rm = await prisma.room.findUnique({ where: { id: realRoomId }, select: { floorId: true } });
+      if (rm) realFloorId = rm.floorId;
+    }
+
+    // 3. Resolve Check UUID safely — NEVER pass a non-existent or dummy "check-..." ID to Prisma (fixes P2003 crash!)
+    let realCheckId: string | null = null;
+    const rawCheckId = body.checkId ? String(body.checkId) : '';
+    if (rawCheckId && UUID_REGEX.test(rawCheckId)) {
+      const existingCheck = await prisma.patrolCheck.findUnique({
+        where: { id: rawCheckId },
+        select: { id: true },
+      });
+      if (existingCheck) {
+        realCheckId = existingCheck.id;
       }
     }
 
-    let realFloorId = body.floorId || null;
-    const isFloorDummy = realFloorId && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(realFloorId) || realFloorId.startsWith('floor-'));
-    if (isFloorDummy) {
-      const mockFloor = mockFloors.find(f => f.id === realFloorId);
-      if (mockFloor) {
-        const dbFloor = await prisma.floor.findUnique({ where: { code: mockFloor.code } });
-        if (dbFloor) realFloorId = dbFloor.id;
-      }
-    }
-
-    if (!realCheckId || isCheckDummy) {
-      const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
-      const patrolDate = new Date(todayStr);
-
+    if (!realCheckId && realRoomId) {
       const recentCheck = await prisma.patrolCheck.findFirst({
         where: {
-          roomId: realRoomId || undefined,
+          roomId: realRoomId,
           userId: auth.id,
-          checkedAt: {
-            gte: patrolDate
-          }
+          checkedAt: { gte: startUtc },
         },
-        orderBy: { checkedAt: 'desc' }
+        orderBy: { checkedAt: 'desc' },
+        select: { id: true },
       });
-      if (recentCheck) realCheckId = recentCheck.id;
+      if (recentCheck) {
+        realCheckId = recentCheck.id;
+      }
     }
 
-    if (isSessionDummy || !realSessionId || realSessionId.startsWith('session-')) {
-      const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(new Date());
-      const patrolDate = new Date(todayStr);
+    // 4. Resolve Session UUID safely — NEVER pass an offline/dummy session ID
+    let realSessionId: string | null = null;
+    const rawSessionId = body.sessionId ? String(body.sessionId) : '';
+    if (rawSessionId && UUID_REGEX.test(rawSessionId)) {
+      const existingSess = await prisma.patrolSession.findUnique({
+        where: { id: rawSessionId },
+        select: { id: true },
+      });
+      if (existingSess) {
+        realSessionId = existingSess.id;
+      }
+    }
 
+    if (!realSessionId) {
       const recentSession = await prisma.patrolSession.findFirst({
         where: {
           userId: auth.id,
-          patrolDate
+          OR: [
+            { status: 'in_progress' },
+            { patrolDate: patrolDateUtc },
+          ],
         },
-        orderBy: { startedAt: 'desc' }
+        orderBy: { startedAt: 'desc' },
+        select: { id: true },
       });
       realSessionId = recentSession ? recentSession.id : null;
     }
@@ -140,17 +175,16 @@ export async function POST(request: NextRequest) {
         userId: auth.id,
         floorId: realFloorId,
         roomId: realRoomId,
-        floorNameSnapshot: floorSnapshot,
-        roomNameSnapshot: roomSnapshot,
+        floorNameSnapshot: floorSnapshot || 'Umum',
+        roomNameSnapshot: roomSnapshot || 'Umum',
         category: body.category || 'lainnya',
-        description: body.description,
+        description: body.description || '-',
       },
     });
 
-    // Log activity
     await prisma.activityLog.create({
       data: { userId: auth.id, action: 'create_finding', entityType: 'finding', entityId: finding.id },
-    });
+    }).catch(() => {});
 
     return NextResponse.json(finding, { status: 201 });
   } catch (error: unknown) {
