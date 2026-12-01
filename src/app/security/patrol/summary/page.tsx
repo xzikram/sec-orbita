@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { syncOfflineData } from '@/lib/sync';
+import { clearAllPatrolDrafts } from '@/lib/patrol-draft';
 import {
   getOfflineCount,
   getCachedFloors,
@@ -247,6 +248,7 @@ export default function PatrolSummaryPage() {
       }
     }
     loadSummary();
+    clearAllPatrolDrafts().catch(() => {});
 
     const handleOnline = () => {
       checkOffline();

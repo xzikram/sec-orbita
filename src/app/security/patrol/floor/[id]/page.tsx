@@ -25,6 +25,13 @@ import {
 import WhatsAppFloorShareModal from '@/components/WhatsAppFloorShareModal';
 import RoomInspectionSheet from '@/components/RoomInspectionSheet';
 import FloorQrScannerSheet from '@/components/FloorQrScannerSheet';
+import {
+  saveActivePatrolView,
+  getActivePatrolView,
+  clearActivePatrolView,
+  resolveCurrentOfficerDraftKey,
+  markAppTabBooted,
+} from '@/lib/patrol-draft';
 
 export default function FloorDetailPage({
   params,
@@ -65,6 +72,7 @@ export default function FloorDetailPage({
   const [showWaModal, setShowWaModal] = useState(false);
   const [inspectingRoom, setInspectingRoom] = useState<Room | null>(null);
   const [isScanningQr, setIsScanningQr] = useState<boolean>(false);
+  const hasRestoredActiveViewRef = useRef(false);
 
   // Check if roomId or scan was requested via URL query params
   useEffect(() => {
@@ -370,21 +378,6 @@ export default function FloorDetailPage({
     }
   }, [floor, floorRooms]);
 
-  if (loading) {
-    return <div className="page-content" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '60dvh' }}><p className="text-sm text-muted">Memuat progress lantai...</p></div>;
-  }
-
-  if (!floor) {
-    return (
-      <div className="page-content" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
-        <p style={{ color: 'var(--text-secondary)', marginBottom: '1rem' }}>Lantai tidak ditemukan</p>
-        <button className="btn btn-outline btn-sm" onClick={() => { window.location.href = '/security/patrol'; }}>
-          Kembali ke Rute Patroli
-        </button>
-      </div>
-    );
-  }
-
   const currentSession = session || { sessionFloors: [] };
   const sessionFloor = currentSession.sessionFloors?.find((sf: any) => {
     if (!floor) return false;
@@ -443,6 +436,87 @@ export default function FloorDetailPage({
   const checked = combinedCheckedSet.size;
   const boundedChecked = Math.min(checked, total);
   const percent = total > 0 ? Math.min(100, Math.round((boundedChecked / total) * 100)) : 0;
+
+  // Restore active RoomInspectionSheet or FloorQrScannerSheet if OS reloaded tab after switching to WhatsApp/another app
+  useEffect(() => {
+    markAppTabBooted();
+    if (loading || hasRestoredActiveViewRef.current) return;
+    if (!floor || floorRooms.length === 0) return;
+
+    hasRestoredActiveViewRef.current = true;
+
+    try {
+      const searchParams = new URLSearchParams(window.location.search);
+      if (searchParams.get('room') || searchParams.get('scan') === '1') {
+        return;
+      }
+
+      const officerKey = resolveCurrentOfficerDraftKey(currentUser);
+      const savedView = getActivePatrolView(officerKey, session?.id);
+      if (!savedView) return;
+
+      const savedFloorCode = String(savedView.floorCode || '').toUpperCase().trim();
+      const isSameFloor =
+        (thisFloorCode && savedFloorCode === thisFloorCode) ||
+        (floor?.id && savedView.floorId === floor.id) ||
+        savedView.floorUrl === window.location.pathname;
+
+      if (!isSameFloor) return;
+
+      if (savedView.activeModal === 'room' && (savedView.roomCode || savedView.roomId)) {
+        const targetCodeUpper = String(savedView.roomCode || '').toUpperCase().trim();
+        const matchedRoom = floorRooms.find(
+          r => (targetCodeUpper && r.code.toUpperCase() === targetCodeUpper) || r.id === savedView.roomId
+        );
+        if (matchedRoom && !combinedCheckedSet.has(matchedRoom.code.toUpperCase())) {
+          setInspectingRoom(matchedRoom);
+          return;
+        }
+      }
+
+      if (savedView.activeModal === 'qr' && !isFloorQrSatisfied) {
+        setIsScanningQr(true);
+      }
+    } catch {}
+  }, [loading, floor, floorRooms, session?.id, currentUser, thisFloorCode, isFloorQrSatisfied]);
+
+  // Continuously persist active floor & modal position so low-RAM app reload or Home Screen icon reopen resumes seamlessly
+  useEffect(() => {
+    if (loading || !hasRestoredActiveViewRef.current || !floor || typeof window === 'undefined') return;
+    const officerKey = resolveCurrentOfficerDraftKey(currentUser);
+
+    if (isFloorCompleted && !inspectingRoom && !isScanningQr) {
+      clearActivePatrolView(officerKey);
+      return;
+    }
+
+    saveActivePatrolView(officerKey, {
+      sessionId: session?.id || 'session-active',
+      floorUrl: window.location.pathname,
+      floorId: floor.id || id,
+      floorCode: thisFloorCode || floor.code || '',
+      floorName: floor.name || '',
+      activeModal: inspectingRoom ? 'room' : isScanningQr ? 'qr' : 'floor',
+      roomId: inspectingRoom?.id || null,
+      roomCode: inspectingRoom?.code || null,
+      roomName: inspectingRoom?.name || null,
+    });
+  }, [loading, floor, id, thisFloorCode, session?.id, currentUser, inspectingRoom, isScanningQr, isFloorCompleted]);
+
+  if (loading) {
+    return <div className="page-content" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '60dvh' }}><p className="text-sm text-muted">Memuat progress lantai...</p></div>;
+  }
+
+  if (!floor) {
+    return (
+      <div className="page-content" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
+        <p style={{ color: 'var(--text-secondary)', marginBottom: '1rem' }}>Lantai tidak ditemukan</p>
+        <button className="btn btn-outline btn-sm" onClick={() => { window.location.href = '/security/patrol'; }}>
+          Kembali ke Rute Patroli
+        </button>
+      </div>
+    );
+  }
 
   // Find next unchecked room in the officer's personal order
   const nextRoom = isFloorCompleted ? null : floorRooms.find(r => !combinedCheckedSet.has(r.code.toUpperCase()));
@@ -663,6 +737,7 @@ export default function FloorDetailPage({
   const handleGoToPatrol = (e?: React.MouseEvent) => {
     if (typeof window !== 'undefined') {
       if (e) e.preventDefault();
+      clearActivePatrolView(resolveCurrentOfficerDraftKey(currentUser));
       window.location.href = '/security/patrol';
     }
   };
@@ -675,6 +750,7 @@ export default function FloorDetailPage({
           <button
             className={`btn btn-ghost btn-icon ${styles.backBtn}`}
             onClick={(e) => {
+              clearActivePatrolView(resolveCurrentOfficerDraftKey(currentUser));
               if (!navigator.onLine) {
                 handleGoToPatrol(e);
               } else {

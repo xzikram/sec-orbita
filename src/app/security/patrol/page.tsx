@@ -24,6 +24,7 @@ import {
   resolveCurrentSchedule,
 } from '@/lib/offline-cache';
 import { syncOfflineData } from '@/lib/sync';
+import { markAppTabBooted, clearAllPatrolDrafts, resolveCurrentOfficerDraftKey } from '@/lib/patrol-draft';
 import WhatsAppFloorShareModal from '@/components/WhatsAppFloorShareModal';
 
 // Canonical physical floor progression for RS Mata JEC ORBITA
@@ -95,6 +96,7 @@ export default function PatrolPage() {
 
   useEffect(() => {
     setMounted(true);
+    markAppTabBooted();
     // 1. Instantly read user's saved route direction preference
     try {
       const saved = localStorage.getItem('patrol-reversed');
@@ -498,6 +500,7 @@ export default function PatrolPage() {
           localStorage.setItem('cached-active-session', JSON.stringify(sess));
         }
       } catch {}
+      await clearAllPatrolDrafts(resolveCurrentOfficerDraftKey(currentUser)).catch(() => {});
     } finally {
       window.location.href = '/security/patrol/summary';
     }

@@ -13,6 +13,14 @@ import {
   getOfflineChecks,
 } from '@/lib/db';
 import { syncOfflineData } from '@/lib/sync';
+import {
+  getActivePatrolView,
+  clearAllPatrolDrafts,
+  consumeColdAppBootFlag,
+  resolveCurrentOfficerDraftKey,
+  MAX_COLD_RESUME_AGE_MS,
+  type ActivePatrolViewState,
+} from '@/lib/patrol-draft';
 import styles from './dashboard.module.css';
 
 interface SessionFloor {
@@ -82,6 +90,7 @@ export default function SecurityDashboard() {
   const [prepareStatusText, setPrepareStatusText] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastRefreshTime, setLastRefreshTime] = useState<Date | null>(null);
+  const [activeResumeView, setActiveResumeView] = useState<ActivePatrolViewState | null>(null);
 
   // Stale date / cross-day session expiry detection helper
   const isSessionStaleOrPastDay = (session: any): boolean => {
@@ -220,9 +229,10 @@ export default function SecurityDashboard() {
       setPrepareProgress(100);
       setPrepareStatusText('Rute patroli siap!');
 
-      window.location.href = '/security/patrol';
+      const targetUrl = activeResumeView?.floorUrl || '/security/patrol';
+      window.location.href = targetUrl;
     } catch {
-      window.location.href = '/security/patrol';
+      window.location.href = activeResumeView?.floorUrl || '/security/patrol';
     } finally {
       setIsPreparingOffline(false);
     }
@@ -248,6 +258,8 @@ export default function SecurityDashboard() {
       try {
         localStorage.removeItem('cached-active-session');
         localStorage.removeItem('lastPatrolState');
+        await clearAllPatrolDrafts(resolveCurrentOfficerDraftKey(currentUser));
+        setActiveResumeView(null);
       } catch {}
 
       setPrepareProgress(45);
@@ -793,6 +805,22 @@ export default function SecurityDashboard() {
 
         const { totalRooms, checkedRooms, floorsCompleted } = computeDashboardPatrolStats(activeSession, floors, offlineChecks);
 
+        const isColdBoot = consumeColdAppBootFlag();
+        if (activeSession && activeSession.status === 'in_progress') {
+          const officerKey = resolveCurrentOfficerDraftKey(loggedInUser);
+          const resumeView = getActivePatrolView(officerKey, activeSession.id, MAX_COLD_RESUME_AGE_MS);
+          setActiveResumeView(resumeView);
+
+          // If OS killed background PWA while officer opened WhatsApp/Phone/Camera and officer tapped Home Screen icon,
+          // jump straight back to their active floor & unsaved room draft seamlessly!
+          if (isColdBoot && resumeView?.floorUrl) {
+            router.replace(resumeView.floorUrl);
+            return;
+          }
+        } else {
+          setActiveResumeView(null);
+        }
+
         const findingsCount = typeof findingsData === 'object' && 'total' in findingsData
           ? findingsData.total
           : Array.isArray(findingsData) ? findingsData.length : 0;
@@ -1322,7 +1350,9 @@ export default function SecurityDashboard() {
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
               </svg>
-              Lanjutkan Patroli (Ronda #{data.session.patrolNumber})
+              {activeResumeView?.floorName
+                ? `Lanjutkan di ${activeResumeView.floorName}${activeResumeView.roomCode ? ` (${activeResumeView.roomCode})` : ''}`
+                : `Lanjutkan Patroli (Ronda #${data.session.patrolNumber})`}
             </button>
             <button
               type="button"

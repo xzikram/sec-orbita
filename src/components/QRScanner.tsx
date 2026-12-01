@@ -36,28 +36,75 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
   const scannerRef = useRef<HTMLDivElement>(null);
   const html5QrRef = useRef<any>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const statusRef = useRef<'loading' | 'scanning' | 'success' | 'error'>('loading');
+  const camerasRef = useRef<any[]>([]);
+  const activeCamIndexRef = useRef(0);
+  const isBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [status, setStatus] = useState<'loading' | 'scanning' | 'success' | 'error'>('loading');
   const [errorMsg, setErrorMsg] = useState('');
   const [cameras, setCameras] = useState<any[]>([]);
   const [activeCamIndex, setActiveCamIndex] = useState(0);
 
-  const startScanner = useCallback(async (selectedCameraId?: string) => {
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    camerasRef.current = cameras;
+  }, [cameras]);
+
+  useEffect(() => {
+    activeCamIndexRef.current = activeCamIndex;
+  }, [activeCamIndex]);
+
+  const stopScannerCleanly = useCallback(async () => {
+    try {
+      if (scannerRef.current) {
+        const videoEl = scannerRef.current.querySelector('video');
+        if (videoEl && videoEl.srcObject) {
+          const media = videoEl.srcObject as MediaStream;
+          media.getTracks().forEach(t => {
+            try { t.stop(); } catch {}
+          });
+          videoEl.srcObject = null;
+        }
+      }
+    } catch {}
+
+    if (html5QrRef.current) {
+      const inst = html5QrRef.current;
+      html5QrRef.current = null;
+      try {
+        if (inst.isScanning) {
+          await inst.stop();
+        }
+      } catch {}
+      try {
+        inst.clear();
+      } catch {}
+    }
+  }, []);
+
+  const startScanner = useCallback(async (selectedCameraId?: string, isRetry = false) => {
+    if (!mountedRef.current) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (statusRef.current === 'success') return;
+    if (isBusyRef.current && !isRetry) return;
+
+    isBusyRef.current = true;
     setStatus('loading');
     setErrorMsg('');
 
     try {
       if (!scannerRef.current) return;
 
-      // Clean up previous instance if running
-      if (html5QrRef.current) {
-        try {
-          if (html5QrRef.current.isScanning) {
-            await html5QrRef.current.stop();
-          }
-          html5QrRef.current.clear();
-        } catch (e) {
-          console.warn('Cleanup previous scanner warning:', e);
-        }
+      await stopScannerCleanly();
+
+      if (!mountedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        return;
       }
 
       // Generate unique element ID
@@ -110,6 +157,7 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
           aspectRatio: 1.0,
         },
         (decodedText) => {
+          statusRef.current = 'success';
           setStatus('success');
           playSuccessBeep();
           if (navigator.vibrate) navigator.vibrate([100, 50, 100]);
@@ -122,6 +170,11 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
           // Normal frame scan tick
         }
       );
+
+      if (!mountedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        await stopScannerCleanly();
+        return;
+      }
 
       // Ensure video element plays and is not paused/black
       if (scannerRef.current) {
@@ -137,34 +190,113 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
 
       setStatus('scanning');
     } catch (err: any) {
+      await stopScannerCleanly();
+      const msg = err instanceof Error ? err.message : String(err || 'Kamera tidak dapat dibuka');
+      const isPermDenied = msg.includes('NotAllowed') || msg.includes('Permission');
+      const isNotFound = msg.includes('NotFound') || msg.includes('DevicesNotFoundError');
+
+      // Auto-retry once if returning from WhatsApp/another app while Android CameraService releases hardware
+      if (
+        !isRetry &&
+        !isPermDenied &&
+        !isNotFound &&
+        mountedRef.current &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        (statusRef.current as string) !== 'success'
+      ) {
+        await new Promise(r => setTimeout(r, 480));
+        if (mountedRef.current && document.visibilityState === 'visible' && (statusRef.current as string) !== 'success') {
+          return startScanner(selectedCameraId, true);
+        }
+        return;
+      }
+
       console.error('QR Scanner start error:', err);
+      if (!mountedRef.current) return;
       setStatus('error');
-      const msg = err instanceof Error ? err.message : 'Kamera tidak dapat dibuka';
-      if (msg.includes('NotAllowed') || msg.includes('Permission')) {
+      if (isPermDenied) {
         setErrorMsg('Izin kamera ditolak browser. Buka Pengaturan Situs browser dan berikan izin Kamera.');
-      } else if (msg.includes('NotFound') || msg.includes('DevicesNotFoundError')) {
+      } else if (isNotFound) {
         setErrorMsg('Kamera tidak ditemukan pada perangkat ini.');
       } else {
         setErrorMsg('Kamera video tidak terbuka. Silakan gunakan tombol "Foto Stiker QR" di bawah.');
       }
       onError?.(msg);
+    } finally {
+      isBusyRef.current = false;
     }
-  }, [onScan, onError]);
+  }, [onScan, onError, stopScannerCleanly]);
 
   useEffect(() => {
+    mountedRef.current = true;
     startScanner();
 
-    return () => {
-      if (html5QrRef.current) {
-        try {
-          if (html5QrRef.current.isScanning) {
-            html5QrRef.current.stop().catch(() => {});
-          }
-          html5QrRef.current.clear();
-        } catch (e) {}
+    const pauseOnBackground = () => {
+      if (resumeTimerRef.current) {
+        clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+      stopScannerCleanly();
+    };
+
+    const resumeOnForeground = () => {
+      if (!mountedRef.current || statusRef.current === 'success') return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = setTimeout(() => {
+        if (!mountedRef.current || statusRef.current === 'success' || isBusyRef.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+        const videoEl = scannerRef.current?.querySelector('video') || null;
+        const media = (videoEl?.srcObject as MediaStream | null) || null;
+        const tracks = media ? media.getVideoTracks() : [];
+        const hasLiveTrack =
+          Boolean(html5QrRef.current?.isScanning) &&
+          Boolean(media?.active) &&
+          tracks.length > 0 &&
+          tracks.some(t => t.readyState === 'live' && t.enabled);
+
+        if (!hasLiveTrack) {
+          const camList = camerasRef.current;
+          const idx = activeCamIndexRef.current;
+          const camId = camList.length > 0 && camList[idx]?.id ? camList[idx].id : undefined;
+          startScanner(camId);
+        } else if (videoEl && videoEl.paused) {
+          videoEl.play().catch(() => {
+            startScanner();
+          });
+        }
+      }, 260);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        pauseOnBackground();
+      } else if (document.visibilityState === 'visible') {
+        resumeOnForeground();
       }
     };
-  }, [startScanner]);
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', pauseOnBackground);
+    window.addEventListener('pageshow', resumeOnForeground);
+    window.addEventListener('focus', resumeOnForeground);
+
+    return () => {
+      mountedRef.current = false;
+      if (resumeTimerRef.current) {
+        clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', pauseOnBackground);
+      window.removeEventListener('pageshow', resumeOnForeground);
+      window.removeEventListener('focus', resumeOnForeground);
+      stopScannerCleanly();
+    };
+  }, [startScanner, stopScannerCleanly]);
 
   const handleSwitchCamera = () => {
     if (cameras.length > 1) {

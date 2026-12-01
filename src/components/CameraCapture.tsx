@@ -29,6 +29,13 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const capturedRef = useRef<string | null>(null);
+  const isCapturingRef = useRef(false);
+  const facingModeRef = useRef<'environment' | 'user'>('environment');
+  const isStartingRef = useRef(false);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState('');
   const [captured, setCaptured] = useState<string | null>(null);
@@ -38,11 +45,26 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
   const [hasTorch, setHasTorch] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
 
+  useEffect(() => {
+    capturedRef.current = captured;
+  }, [captured]);
+
+  useEffect(() => {
+    isCapturingRef.current = isCapturing;
+  }, [isCapturing]);
+
+  useEffect(() => {
+    facingModeRef.current = facingMode;
+  }, [facingMode]);
+
   const stopCameraTracks = useCallback(() => {
     try {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach(t => {
-          try { t.stop(); } catch {}
+          try {
+            t.onended = null;
+            t.stop();
+          } catch {}
         });
         streamRef.current = null;
       }
@@ -54,7 +76,12 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     setTorchOn(false);
   }, []);
 
-  const startCamera = useCallback(async (facing: 'environment' | 'user') => {
+  const startCamera = useCallback(async (facing: 'environment' | 'user', isRetry = false) => {
+    if (!mountedRef.current) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (isStartingRef.current && !isRetry) return;
+
+    isStartingRef.current = true;
     setIsStarting(true);
     setError('');
     stopCameraTracks();
@@ -69,11 +96,33 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         audio: false,
       });
 
+      // If user switched app or unmounted while awaiting camera permission/hardware
+      if (!mountedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden') || capturedRef.current) {
+        mediaStream.getTracks().forEach(t => {
+          try { t.stop(); } catch {}
+        });
+        return;
+      }
+
       streamRef.current = mediaStream;
       setStream(mediaStream);
 
+      const track = mediaStream.getVideoTracks()[0];
+      if (track) {
+        track.onended = () => {
+          // If OS/other app briefly revoked camera while still visible, auto-recover cleanly
+          if (mountedRef.current && typeof document !== 'undefined' && document.visibilityState === 'visible' && !capturedRef.current && !isCapturingRef.current) {
+            if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+            resumeTimerRef.current = setTimeout(() => {
+              if (mountedRef.current && document.visibilityState === 'visible' && !capturedRef.current) {
+                startCamera(facingModeRef.current, true);
+              }
+            }, 350);
+          }
+        };
+      }
+
       try {
-        const track = mediaStream.getVideoTracks()[0];
         if (track && typeof (track as any).getCapabilities === 'function') {
           const caps = (track as any).getCapabilities();
           setHasTorch(!!caps?.torch);
@@ -88,9 +137,29 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         videoRef.current.srcObject = mediaStream;
         await videoRef.current.play().catch(() => {});
       }
-    } catch (err) {
-      console.error('Camera error:', err);
+    } catch (err: any) {
       stopCameraTracks();
+
+      // When returning from WhatsApp / Camera / Phone call on Android, hardware camera service
+      // may need ~300-450ms to release lock from the previous app. Retry once automatically!
+      const errName = err?.name || '';
+      if (
+        !isRetry &&
+        mountedRef.current &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        !capturedRef.current &&
+        errName !== 'NotAllowedError' &&
+        errName !== 'NotFoundError'
+      ) {
+        await new Promise(r => setTimeout(r, 450));
+        if (mountedRef.current && document.visibilityState === 'visible' && !capturedRef.current) {
+          return startCamera(facing, true);
+        }
+        return;
+      }
+
+      console.error('Camera error:', err);
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         setError('Izin kamera ditolak. Buka pengaturan browser untuk mengizinkan akses kamera.');
       } else if (err instanceof DOMException && err.name === 'NotFoundError') {
@@ -99,13 +168,74 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         setError('Gagal mengakses kamera. Gunakan tombol di bawah untuk mengambil foto.');
       }
     } finally {
-      setIsStarting(false);
+      isStartingRef.current = false;
+      if (mountedRef.current) {
+        setIsStarting(false);
+      }
     }
   }, [stopCameraTracks]);
 
   useEffect(() => {
+    mountedRef.current = true;
     startCamera('environment');
+
+    const releaseOnBackground = () => {
+      if (resumeTimerRef.current) {
+        clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+      stopCameraTracks();
+    };
+
+    const resumeOnForeground = () => {
+      if (!mountedRef.current || capturedRef.current || isCapturingRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = setTimeout(() => {
+        if (!mountedRef.current || capturedRef.current || isCapturingRef.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+        const currentStream = streamRef.current;
+        const tracks = currentStream ? currentStream.getVideoTracks() : [];
+        const hasLiveTrack =
+          Boolean(currentStream?.active) &&
+          tracks.length > 0 &&
+          tracks.some(t => t.readyState === 'live' && t.enabled);
+
+        if (!hasLiveTrack) {
+          startCamera(facingModeRef.current);
+        } else if (videoRef.current && videoRef.current.paused) {
+          videoRef.current.play().catch(() => {
+            startCamera(facingModeRef.current);
+          });
+        }
+      }, 240);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        releaseOnBackground();
+      } else if (document.visibilityState === 'visible') {
+        resumeOnForeground();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', releaseOnBackground);
+    window.addEventListener('pageshow', resumeOnForeground);
+    window.addEventListener('focus', resumeOnForeground);
+
     return () => {
+      mountedRef.current = false;
+      if (resumeTimerRef.current) {
+        clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', releaseOnBackground);
+      window.removeEventListener('pageshow', resumeOnForeground);
+      window.removeEventListener('focus', resumeOnForeground);
       stopCameraTracks();
     };
   }, [startCamera, stopCameraTracks]);

@@ -6,6 +6,12 @@ import { submitRoomCheck, submitFinding } from '@/lib/data-client';
 import { reportClientError } from '@/lib/error-reporter';
 import { getDefaultChecklistItems } from '@/lib/offline-cache';
 import {
+  saveRoomDraft,
+  loadRoomDraft,
+  clearRoomDraft,
+  resolveCurrentOfficerDraftKey,
+} from '@/lib/patrol-draft';
+import {
   Room,
   findingCategoryLabels,
   type FindingCategory,
@@ -90,6 +96,9 @@ export default function RoomInspectionSheet({
   const [syncMode, setSyncMode] = useState<'online' | 'offline'>('online');
   const [lastSavedNextRoom, setLastSavedNextRoom] = useState<Room | null>(null);
   const [isFloorNowFullyChecked, setIsFloorNowFullyChecked] = useState(false);
+  const [isDraftRestored, setIsDraftRestored] = useState(false);
+  const draftHydratedRoomRef = useRef<string | null>(null);
+  const latestDraftRef = useRef<any>(null);
 
   // Speech recognition states
   const [isRecordingRemarks, setIsRecordingRemarks] = useState(false);
@@ -136,6 +145,8 @@ export default function RoomInspectionSheet({
   }, [onClose]);
 
   const resetForRoom = (targetRoom: Room) => {
+    draftHydratedRoomRef.current = null;
+    setIsDraftRestored(false);
     setCurrentRoom(targetRoom);
     setShowSuccess(false);
     setPhoto(null);
@@ -223,6 +234,131 @@ export default function RoomInspectionSheet({
   const totalRoomsCount = Math.max(1, activeFloorRooms.length);
   const displayRoomOrder = currentRoomIndex !== -1 ? currentRoomIndex + 1 : 1;
   const isCurrentRoomAlreadyChecked = checkedCodes.has(currentRoom.code);
+  const officerDraftKey = resolveCurrentOfficerDraftKey(currentUser);
+  const activeSessionIdForDraft = sessionFloor?.sessionId || session?.id || 'session-active';
+
+  // Restore any unsaved draft for this room (e.g. after switching to WhatsApp/other apps & OS reload)
+  useEffect(() => {
+    let cancelled = false;
+    const targetCode = currentRoom?.code;
+    if (!targetCode) return;
+
+    draftHydratedRoomRef.current = null;
+
+    if (isCurrentRoomAlreadyChecked) {
+      clearRoomDraft(officerDraftKey, targetCode).catch(() => {});
+      draftHydratedRoomRef.current = targetCode;
+      setIsDraftRestored(false);
+      return;
+    }
+
+    loadRoomDraft(officerDraftKey, targetCode, activeSessionIdForDraft)
+      .then(draft => {
+        if (cancelled) return;
+        if (draft) {
+          if (draft.photo) setPhoto(draft.photo);
+          if (draft.acStatus) setAcStatus(draft.acStatus);
+          if (draft.lightStatus) setLightStatus(draft.lightStatus);
+          if (draft.musicStatus) setMusicStatus(draft.musicStatus);
+          if (draft.checklistValues && Object.keys(draft.checklistValues).length > 0) {
+            setChecklistValues(draft.checklistValues);
+          }
+          if (draft.condition) setCondition(draft.condition);
+          if (typeof draft.remarks === 'string') setRemarks(draft.remarks);
+          if (draft.findingCategory) setFindingCategory(draft.findingCategory as FindingCategory);
+          if (typeof draft.findingDescription === 'string') setFindingDescription(draft.findingDescription);
+          setIsDraftRestored(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          draftHydratedRoomRef.current = targetCode;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentRoom?.id, currentRoom?.code, officerDraftKey, activeSessionIdForDraft, isCurrentRoomAlreadyChecked]);
+
+  // Auto-save room draft on every field change + flush on app switch (visibilitychange / pagehide)
+  useEffect(() => {
+    const payload = {
+      sessionId: activeSessionIdForDraft,
+      floorId: currentRoom?.floorId || floor?.id || '',
+      floorCode: floor?.code || '',
+      roomId: currentRoom?.id || '',
+      roomCode: currentRoom?.code || '',
+      roomName: currentRoom?.name || '',
+      acStatus,
+      lightStatus,
+      musicStatus,
+      checklistValues,
+      condition,
+      remarks,
+      findingCategory,
+      findingDescription,
+      photo,
+    };
+    latestDraftRef.current = {
+      officerDraftKey,
+      payload,
+      flags: { hasAc: currentRoom?.hasAc, hasMusic: currentRoom?.hasMusic },
+      canPersist: !showSuccess && !isCurrentRoomAlreadyChecked && draftHydratedRoomRef.current === currentRoom?.code,
+    };
+
+    if (!showSuccess && !isCurrentRoomAlreadyChecked && draftHydratedRoomRef.current === currentRoom?.code) {
+      saveRoomDraft(officerDraftKey, payload, {
+        hasAc: currentRoom?.hasAc,
+        hasMusic: currentRoom?.hasMusic,
+      }).catch(() => {});
+    }
+  }, [
+    officerDraftKey,
+    activeSessionIdForDraft,
+    currentRoom?.id,
+    currentRoom?.code,
+    currentRoom?.name,
+    currentRoom?.floorId,
+    currentRoom?.hasAc,
+    currentRoom?.hasMusic,
+    floor?.id,
+    floor?.code,
+    acStatus,
+    lightStatus,
+    musicStatus,
+    checklistValues,
+    condition,
+    remarks,
+    findingCategory,
+    findingDescription,
+    photo,
+    showSuccess,
+    isCurrentRoomAlreadyChecked,
+  ]);
+
+  useEffect(() => {
+    const flushDraftNow = () => {
+      const snap = latestDraftRef.current;
+      if (snap && snap.canPersist && snap.payload?.roomCode) {
+        saveRoomDraft(snap.officerDraftKey, snap.payload, snap.flags).catch(() => {});
+      }
+    };
+
+    const handleVis = () => {
+      if (document.visibilityState === 'hidden') {
+        flushDraftNow();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVis);
+    window.addEventListener('pagehide', flushDraftNow);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVis);
+      window.removeEventListener('pagehide', flushDraftNow);
+    };
+  }, []);
 
   const toggleSpeechRecognition = (target: 'remarks' | 'finding') => {
     setSpeechError(null);
@@ -460,6 +596,10 @@ export default function RoomInspectionSheet({
         } catch {}
       }
 
+      // Clear temporary draft immediately now that check is permanently saved
+      clearRoomDraft(officerDraftKey, currentRoom.code).catch(() => {});
+      setIsDraftRestored(false);
+
       setIsFloorNowFullyChecked(isAllRoomsDone);
       setLastSavedNextRoom(nextUnchecked);
       setSyncMode(result.mode);
@@ -638,6 +778,48 @@ export default function RoomInspectionSheet({
                 </div>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* Restored Draft Notice (after app switch / low-RAM reload) */}
+        {isDraftRestored && !isCurrentRoomAlreadyChecked && (
+          <div style={{
+            background: '#eff6ff',
+            border: '1px solid #bfdbfe',
+            borderRadius: '12px',
+            padding: '9px 12px',
+            marginBottom: '12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ fontSize: '15px', lineHeight: 1 }}>🔄</span>
+              <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#1e40af' }}>
+                Draft foto & checklist dipulihkan otomatis
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                clearRoomDraft(officerDraftKey, currentRoom.code).catch(() => {});
+                resetForRoom(currentRoom);
+              }}
+              style={{
+                background: 'transparent',
+                border: '1px solid #93c5fd',
+                borderRadius: '6px',
+                padding: '3px 8px',
+                fontSize: '11px',
+                fontWeight: 700,
+                color: '#1d4ed8',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              Reset
+            </button>
           </div>
         )}
 

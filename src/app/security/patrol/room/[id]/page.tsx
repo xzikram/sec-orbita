@@ -18,6 +18,13 @@ import {
   matchFloor,
 } from '@/lib/db';
 import {
+  saveRoomDraft,
+  loadRoomDraft,
+  clearRoomDraft,
+  resolveCurrentOfficerDraftKey,
+  markAppTabBooted,
+} from '@/lib/patrol-draft';
+import {
   floors,
   getRoomById,
   getFloorById,
@@ -101,6 +108,8 @@ export default function RoomCheckPage({
   const [floorRooms, setFloorRooms] = useState<any[]>([]);
 
   const recognitionRef = useRef<any>(null);
+  const draftHydratedRoomRef = useRef<string | null>(null);
+  const latestDraftRef = useRef<any>(null);
 
   useEffect(() => {
     if (paramId && paramId !== currentRoomId) {
@@ -310,6 +319,115 @@ export default function RoomCheckPage({
     }
     loadData();
   }, [currentRoomId]);
+
+  // Auto-draft hydration & persistence for standalone room page (must stay above conditional returns)
+  useEffect(() => {
+    markAppTabBooted();
+    let cancelled = false;
+    const targetCode = room?.code;
+    if (!targetCode) return;
+
+    draftHydratedRoomRef.current = null;
+    const officerKey = resolveCurrentOfficerDraftKey(currentUser);
+    const activeSid = session?.id || 'session-active';
+
+    loadRoomDraft(officerKey, targetCode, activeSid)
+      .then(draft => {
+        if (cancelled || !draft) return;
+        if (draft.photo) setPhoto(draft.photo);
+        if (draft.acStatus) setAcStatus(draft.acStatus);
+        if (draft.lightStatus) setLightStatus(draft.lightStatus);
+        if (draft.musicStatus) setMusicStatus(draft.musicStatus);
+        if (draft.checklistValues && Object.keys(draft.checklistValues).length > 0) {
+          setChecklistValues(draft.checklistValues);
+        }
+        if (draft.condition) setCondition(draft.condition);
+        if (typeof draft.remarks === 'string') setRemarks(draft.remarks);
+        if (draft.findingCategory) setFindingCategory(draft.findingCategory as FindingCategory);
+        if (typeof draft.findingDescription === 'string') setFindingDescription(draft.findingDescription);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          draftHydratedRoomRef.current = targetCode;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [room?.id, room?.code, currentUser, session?.id]);
+
+  useEffect(() => {
+    if (!room?.code) return;
+    const officerKey = resolveCurrentOfficerDraftKey(currentUser);
+    const payload = {
+      sessionId: session?.id || 'session-active',
+      floorId: room.floorId || dbFloor?.id || '',
+      floorCode: dbFloor?.code || '',
+      roomId: room.id,
+      roomCode: room.code,
+      roomName: room.name || '',
+      acStatus,
+      lightStatus,
+      musicStatus,
+      checklistValues,
+      condition,
+      remarks,
+      findingCategory,
+      findingDescription,
+      photo,
+    };
+    latestDraftRef.current = {
+      officerKey,
+      payload,
+      flags: { hasAc: room.hasAc, hasMusic: room.hasMusic },
+      canPersist: !showSuccess && draftHydratedRoomRef.current === room.code,
+    };
+
+    if (!showSuccess && draftHydratedRoomRef.current === room.code) {
+      saveRoomDraft(officerKey, payload, { hasAc: room.hasAc, hasMusic: room.hasMusic }).catch(() => {});
+    }
+  }, [
+    room?.id,
+    room?.code,
+    room?.name,
+    room?.floorId,
+    room?.hasAc,
+    room?.hasMusic,
+    dbFloor?.id,
+    dbFloor?.code,
+    currentUser,
+    session?.id,
+    acStatus,
+    lightStatus,
+    musicStatus,
+    checklistValues,
+    condition,
+    remarks,
+    findingCategory,
+    findingDescription,
+    photo,
+    showSuccess,
+  ]);
+
+  useEffect(() => {
+    const flushNow = () => {
+      const snap = latestDraftRef.current;
+      if (snap && snap.canPersist && snap.payload?.roomCode) {
+        saveRoomDraft(snap.officerKey, snap.payload, snap.flags).catch(() => {});
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', flushNow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', flushNow);
+    };
+  }, []);
 
   if (loading) {
     return <div className="page-content" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '60dvh' }}><p className="text-sm text-muted">Memuat data pemeriksaan...</p></div>;
@@ -568,6 +686,9 @@ export default function RoomCheckPage({
       } catch (e) {
         console.error('Failed to save lastPatrolState:', e);
       }
+
+      // Clear room draft immediately after permanent save
+      clearRoomDraft(resolveCurrentOfficerDraftKey(currentUser), room.code).catch(() => {});
 
       // Show success screen immediately
       setSyncMode(result.mode);

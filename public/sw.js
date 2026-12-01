@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sec-patrol-v32';
+const CACHE_NAME = 'sec-patrol-v33';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/offline.html',

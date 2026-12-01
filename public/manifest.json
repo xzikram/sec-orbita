@@ -7,6 +7,9 @@
   "scope": "/",
   "display": "standalone",
   "display_override": ["standalone", "window-controls-overlay", "minimal-ui"],
+  "launch_handler": {
+    "client_mode": ["focus-existing", "auto"]
+  },
   "background_color": "#0A1628",
   "theme_color": "#0A1628",
   "orientation": "portrait",
