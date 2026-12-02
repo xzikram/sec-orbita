@@ -25,6 +25,24 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+const TORCH_STORAGE_KEY = 'patrol-camera-torch';
+
+function readSavedTorchPreference(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(TORCH_STORAGE_KEY) === 'on';
+  } catch {
+    return false;
+  }
+}
+
+function writeSavedTorchPreference(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(TORCH_STORAGE_KEY, enabled ? 'on' : 'off');
+  } catch {}
+}
+
 export default function CameraCapture({ onCapture, onCancel, watermarkText, roomName, officerName }: CameraCaptureProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -32,6 +50,8 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
   const capturedRef = useRef<string | null>(null);
   const isCapturingRef = useRef(false);
   const facingModeRef = useRef<'environment' | 'user'>('environment');
+  const preferredTorchRef = useRef<boolean>(readSavedTorchPreference());
+  const torchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isStartingRef = useRef(false);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
@@ -43,7 +63,7 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [isStarting, setIsStarting] = useState(true);
   const [hasTorch, setHasTorch] = useState(false);
-  const [torchOn, setTorchOn] = useState(false);
+  const [torchOn, setTorchOn] = useState<boolean>(() => readSavedTorchPreference());
 
   useEffect(() => {
     capturedRef.current = captured;
@@ -58,6 +78,10 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
   }, [facingMode]);
 
   const stopCameraTracks = useCallback(() => {
+    if (torchRetryTimerRef.current) {
+      clearTimeout(torchRetryTimerRef.current);
+      torchRetryTimerRef.current = null;
+    }
     try {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach(t => {
@@ -73,7 +97,6 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
       }
     } catch {}
     setStream(null);
-    setTorchOn(false);
   }, []);
 
   const startCamera = useCallback(async (facing: 'environment' | 'user', isRetry = false) => {
@@ -85,6 +108,9 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     setIsStarting(true);
     setError('');
     stopCameraTracks();
+
+    // Sync latest sticky torch preference from localStorage
+    preferredTorchRef.current = readSavedTorchPreference();
 
     try {
       const mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -122,20 +148,46 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         };
       }
 
+      let supportsTorch = false;
       try {
         if (track && typeof (track as any).getCapabilities === 'function') {
           const caps = (track as any).getCapabilities();
-          setHasTorch(!!caps?.torch);
-        } else {
-          setHasTorch(false);
+          supportsTorch = Boolean(caps?.torch);
         }
       } catch {
-        setHasTorch(false);
+        supportsTorch = false;
       }
+      setHasTorch(supportsTorch);
 
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
         await videoRef.current.play().catch(() => {});
+      }
+
+      // Sticky Blitz: If officer previously turned torch ON, auto-enable it as soon as camera starts!
+      if (supportsTorch && facing === 'environment' && preferredTorchRef.current && track) {
+        setTorchOn(true);
+        try {
+          await (track as any).applyConstraints({
+            advanced: [{ torch: true }],
+          });
+        } catch {}
+
+        // Second pass ~220ms after video frames begin flowing (ensures Android ISP applies torch reliably across Samsung/Oppo/Vivo/Xiaomi)
+        torchRetryTimerRef.current = setTimeout(() => {
+          if (
+            mountedRef.current &&
+            streamRef.current === mediaStream &&
+            preferredTorchRef.current &&
+            track.readyState === 'live'
+          ) {
+            try {
+              (track as any).applyConstraints({ advanced: [{ torch: true }] }).catch(() => {});
+            } catch {}
+          }
+        }, 220);
+      } else {
+        setTorchOn(false);
       }
     } catch (err: any) {
       stopCameraTracks();
@@ -258,10 +310,12 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
       const track = activeStream.getVideoTracks()[0];
       if (track) {
         const nextState = !torchOn;
+        preferredTorchRef.current = nextState;
+        writeSavedTorchPreference(nextState);
+        setTorchOn(nextState);
         await (track as any).applyConstraints({
           advanced: [{ torch: nextState }],
         });
-        setTorchOn(nextState);
       }
     } catch (err) {
       console.warn('Torch toggle warning:', err);

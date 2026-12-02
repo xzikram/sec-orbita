@@ -32,6 +32,24 @@ function playSuccessBeep() {
   } catch {}
 }
 
+const TORCH_STORAGE_KEY = 'patrol-camera-torch';
+
+function readSavedTorchPreference(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(TORCH_STORAGE_KEY) === 'on';
+  } catch {
+    return false;
+  }
+}
+
+function writeSavedTorchPreference(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(TORCH_STORAGE_KEY, enabled ? 'on' : 'off');
+  } catch {}
+}
+
 export default function QRScanner({ onScan, onError, onCancel, floorName, hideHeader = false }: QRScannerProps) {
   const scannerRef = useRef<HTMLDivElement>(null);
   const html5QrRef = useRef<any>(null);
@@ -39,6 +57,8 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
   const statusRef = useRef<'loading' | 'scanning' | 'success' | 'error'>('loading');
   const camerasRef = useRef<any[]>([]);
   const activeCamIndexRef = useRef(0);
+  const preferredTorchRef = useRef<boolean>(readSavedTorchPreference());
+  const torchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isBusyRef = useRef(false);
   const mountedRef = useRef(true);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -47,6 +67,8 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
   const [errorMsg, setErrorMsg] = useState('');
   const [cameras, setCameras] = useState<any[]>([]);
   const [activeCamIndex, setActiveCamIndex] = useState(0);
+  const [hasTorch, setHasTorch] = useState(false);
+  const [torchOn, setTorchOn] = useState<boolean>(() => readSavedTorchPreference());
 
   useEffect(() => {
     statusRef.current = status;
@@ -61,6 +83,10 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
   }, [activeCamIndex]);
 
   const stopScannerCleanly = useCallback(async () => {
+    if (torchRetryTimerRef.current) {
+      clearTimeout(torchRetryTimerRef.current);
+      torchRetryTimerRef.current = null;
+    }
     try {
       if (scannerRef.current) {
         const videoEl = scannerRef.current.querySelector('video');
@@ -176,7 +202,8 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
         return;
       }
 
-      // Ensure video element plays and is not paused/black
+      // Ensure video element plays and is not paused/black, and auto-enable sticky blitz if supported!
+      preferredTorchRef.current = readSavedTorchPreference();
       if (scannerRef.current) {
         const videoEl = scannerRef.current.querySelector('video');
         if (videoEl) {
@@ -184,7 +211,32 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
           videoEl.setAttribute('webkit-playsinline', 'true');
           videoEl.setAttribute('autoplay', 'true');
           videoEl.setAttribute('muted', 'true');
-          videoEl.play().catch(() => {});
+          await videoEl.play().catch(() => {});
+
+          const media = (videoEl.srcObject as MediaStream | null) || null;
+          const track = media?.getVideoTracks?.()?.[0];
+          let supportsTorch = false;
+          try {
+            const caps = (track as any)?.getCapabilities?.();
+            supportsTorch = Boolean(caps?.torch);
+          } catch {}
+          setHasTorch(supportsTorch);
+
+          if (supportsTorch && preferredTorchRef.current && track) {
+            setTorchOn(true);
+            try {
+              await (track as any).applyConstraints({ advanced: [{ torch: true }] });
+            } catch {}
+            torchRetryTimerRef.current = setTimeout(() => {
+              if (mountedRef.current && preferredTorchRef.current && track.readyState === 'live') {
+                try {
+                  (track as any).applyConstraints({ advanced: [{ torch: true }] }).catch(() => {});
+                } catch {}
+              }
+            }, 240);
+          } else {
+            setTorchOn(false);
+          }
         }
       }
 
@@ -308,6 +360,24 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
     }
   };
 
+  const handleToggleTorch = async () => {
+    const videoEl = scannerRef.current?.querySelector('video') || null;
+    const media = (videoEl?.srcObject as MediaStream | null) || null;
+    const track = media?.getVideoTracks?.()?.[0];
+    if (!track) return;
+    try {
+      const nextState = !torchOn;
+      preferredTorchRef.current = nextState;
+      writeSavedTorchPreference(nextState);
+      setTorchOn(nextState);
+      await (track as any).applyConstraints({
+        advanced: [{ torch: nextState }],
+      });
+    } catch (err) {
+      console.warn('QR torch toggle warning:', err);
+    }
+  };
+
   const handleFileScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -411,6 +481,20 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
         >
           📷 Foto Stiker QR
         </button>
+        {hasTorch && (
+          <button
+            type="button"
+            className={styles.controlBtn}
+            onClick={handleToggleTorch}
+            style={
+              torchOn
+                ? { background: '#f59e0b', color: '#ffffff', borderColor: '#d97706', fontWeight: 700 }
+                : undefined
+            }
+          >
+            🔦 {torchOn ? 'Blitz ON' : 'Blitz OFF'}
+          </button>
+        )}
         {cameras.length > 1 && (
           <button
             type="button"
