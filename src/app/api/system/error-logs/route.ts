@@ -32,9 +32,12 @@ export async function POST(request: NextRequest) {
     const message = String(body.message || body.errorMessage || 'Unknown Error').slice(0, 2000);
     const lowerMsg = message.toLowerCase();
 
-    // Server-side guard: Never record intentional aborts / cancellation false alarms
+    // Server-side guard: Never record intentional aborts / camera teardown false alarms
     if (
       lowerMsg.includes('aborted') ||
+      lowerMsg.includes('onabort') ||
+      lowerMsg.includes('renderedcameraimpl') ||
+      lowerMsg.includes('play() request was interrupted') ||
       lowerMsg.includes('aborterror') ||
       lowerMsg.includes('the operation was aborted') ||
       lowerMsg.includes('resizeobserver') ||

@@ -474,6 +474,9 @@ export async function POST(request: NextRequest) {
       totalSynced: syncedCheckIds.length + syncedFindingIds.length + syncedQrScanIds.length,
     });
   } catch (err: any) {
+    if (err?.code === 'ECONNRESET' || err?.name === 'AbortError' || String(err?.message || '').toLowerCase() === 'aborted' || request.signal?.aborted) {
+      return new NextResponse(null, { status: 499 });
+    }
     console.error('Batch Sync Bundle Error:', err);
     return NextResponse.json({
       success: false,

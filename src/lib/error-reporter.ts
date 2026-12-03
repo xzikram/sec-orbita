@@ -23,9 +23,12 @@ export async function reportClientError(payload: SystemErrorPayload): Promise<vo
 
   const msg = String(payload.message || '');
   const lowerMsg = msg.toLowerCase();
-  // Ignore expected network drop, user aborts, timeout cancellations, or false alarms
+  // Ignore expected network drop, user aborts, camera teardown events, or false alarms
   if (
     lowerMsg.includes('aborted') ||
+    lowerMsg.includes('onabort') ||
+    lowerMsg.includes('renderedcameraimpl') ||
+    lowerMsg.includes('play() request was interrupted') ||
     lowerMsg.includes('aborterror') ||
     lowerMsg.includes('the operation was aborted') ||
     lowerMsg.includes('signal is aborted') ||

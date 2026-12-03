@@ -169,7 +169,10 @@ export async function POST(request: NextRequest) {
       verifiedFloorCode,
       verifiedFloorName,
     });
-  } catch (error: unknown) {
+  } catch (error: any) {
+    if (error?.code === 'ECONNRESET' || error?.name === 'AbortError' || String(error?.message || '').toLowerCase() === 'aborted' || request.signal?.aborted) {
+      return new NextResponse(null, { status: 499 });
+    }
     const msg = error instanceof Error ? error.message : 'Server error';
     return NextResponse.json({ error: msg }, { status: 500 });
   }

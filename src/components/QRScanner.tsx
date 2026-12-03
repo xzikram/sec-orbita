@@ -87,19 +87,21 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
       clearTimeout(torchRetryTimerRef.current);
       torchRetryTimerRef.current = null;
     }
+
+    // 1. Detach html5-qrcode's internal video.onabort listener FIRST so stopping/unmounting never throws
+    //    "RenderedCameraImpl video surface onabort() called"!
+    let lingeringVideo: HTMLVideoElement | null = null;
     try {
       if (scannerRef.current) {
-        const videoEl = scannerRef.current.querySelector('video');
-        if (videoEl && videoEl.srcObject) {
-          const media = videoEl.srcObject as MediaStream;
-          media.getTracks().forEach(t => {
-            try { t.stop(); } catch {}
-          });
-          videoEl.srcObject = null;
+        lingeringVideo = scannerRef.current.querySelector('video');
+        if (lingeringVideo) {
+          lingeringVideo.onabort = null;
+          lingeringVideo.onerror = null;
         }
       }
     } catch {}
 
+    // 2. Stop html5-qrcode instance cleanly before releasing any leftover media tracks
     if (html5QrRef.current) {
       const inst = html5QrRef.current;
       html5QrRef.current = null;
@@ -112,6 +114,19 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
         inst.clear();
       } catch {}
     }
+
+    // 3. Ensure any remaining hardware camera tracks are released
+    try {
+      const vEl = lingeringVideo || scannerRef.current?.querySelector('video') || null;
+      if (vEl && vEl.srcObject) {
+        vEl.onabort = null;
+        const media = vEl.srcObject as MediaStream;
+        media.getTracks().forEach(t => {
+          try { t.stop(); } catch {}
+        });
+        vEl.srcObject = null;
+      }
+    } catch {}
   }, []);
 
   const startScanner = useCallback(async (selectedCameraId?: string, isRetry = false) => {
@@ -188,6 +203,11 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
           playSuccessBeep();
           if (navigator.vibrate) navigator.vibrate([100, 50, 100]);
           try {
+            const vEl = scannerRef.current?.querySelector('video');
+            if (vEl) {
+              vEl.onabort = null;
+              vEl.onerror = null;
+            }
             qrInstance.stop().catch(() => {});
           } catch (e) {}
           setTimeout(() => onScan(decodedText), 500);
@@ -207,6 +227,8 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
       if (scannerRef.current) {
         const videoEl = scannerRef.current.querySelector('video');
         if (videoEl) {
+          // Neutralize html5-qrcode's noisy video.onabort rejection handler during normal scanner teardown
+          videoEl.onabort = null;
           videoEl.setAttribute('playsinline', 'true');
           videoEl.setAttribute('webkit-playsinline', 'true');
           videoEl.setAttribute('autoplay', 'true');

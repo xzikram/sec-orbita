@@ -124,7 +124,7 @@ function PrintPatrolBookContent() {
   const formatCheckTime = (timeString: string | undefined) => {
     if (!timeString) return '—';
     const date = new Date(timeString);
-    return date.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false });
+    return date.toLocaleTimeString('id-ID', { timeZone: 'Asia/Makassar', hour: '2-digit', minute: '2-digit', hour12: false }).replace('.', ':');
   };
 
   if (loading) {

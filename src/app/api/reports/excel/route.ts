@@ -1,53 +1,42 @@
 import { NextRequest, NextResponse } from 'next/server';
 import ExcelJS from 'exceljs';
+import path from 'path';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
 import { resolveEffectivePatrolNumber, getMakassarTimeParts } from '@/lib/shifts';
 
 // ============================================================================
-// CORPORATE STYLING CONSTANTS — RS MATA JEC ORBITA @ MAKASSAR
+// FORMAL HOSPITAL LOGBOOK PALETTE — MATCHING "CETAK BUKU PATROLI"
 // ============================================================================
-const COLORS = {
-  navyDark: 'FF0F172A',
-  navyPrimary: 'FF1E3A8A',
-  navySub: 'FF1E40AF',
-  skyAccent: 'FF0284C7',
-  infoBg: 'FFEFF6FF',
-  infoText: 'FF1E3A8A',
-  zebraOdd: 'FFF8FAFC',
+const PALETTE = {
+  black: 'FF000000',
+  textDark: 'FF111827',
+  textMuted: 'FF4B5563',
+  brandGreen: 'FF0B6623', // Official JEC ORBITA Dark Green
   white: 'FFFFFFFF',
-  borderLight: 'FFCBD5E1',
-  borderMedium: 'FF94A3B8',
-  borderDark: 'FF475569',
-  textPrimary: 'FF0F172A',
-  textMuted: 'FF64748B',
+  headerGray: 'FFF0F0F0', // Classic Cetak Buku table header (#f0f0f0)
+  subHeaderGray: 'FFF7F7F7',
+  floorCellGray: 'FFEAEAEA', // Classic Cetak Buku merged floor column (#eaeaea)
+  disabledCell: 'FFF8FAFC',
+  zebraRow: 'FFFAFAFA',
+  borderBlack: 'FF000000',
+  borderGray: 'FF64748B',
   successBg: 'FFDCFCE7',
   successText: 'FF166534',
   warnBg: 'FFFEF3C7',
   warnText: 'FF92400E',
   dangerBg: 'FFFEE2E2',
   dangerText: 'FF991B1B',
-  neutralBg: 'FFF1F5F9',
-  neutralText: 'FF475569',
-  floorGroupBg: 'FFE0F2FE',
-  floorGroupText: 'FF0C4A6E',
   goldBg: 'FFFEF9C3',
   silverBg: 'FFF1F5F9',
   bronzeBg: 'FFFFEDD5',
 };
 
-const THIN_BORDER: Partial<ExcelJS.Borders> = {
-  top: { style: 'thin', color: { argb: COLORS.borderLight } },
-  left: { style: 'thin', color: { argb: COLORS.borderLight } },
-  bottom: { style: 'thin', color: { argb: COLORS.borderLight } },
-  right: { style: 'thin', color: { argb: COLORS.borderLight } },
-};
-
-const HEADER_BORDER: Partial<ExcelJS.Borders> = {
-  top: { style: 'thin', color: { argb: COLORS.navyDark } },
-  left: { style: 'thin', color: { argb: COLORS.borderMedium } },
-  bottom: { style: 'medium', color: { argb: COLORS.navyDark } },
-  right: { style: 'thin', color: { argb: COLORS.borderMedium } },
+const BLACK_THIN_BORDER: Partial<ExcelJS.Borders> = {
+  top: { style: 'thin', color: { argb: PALETTE.borderBlack } },
+  left: { style: 'thin', color: { argb: PALETTE.borderBlack } },
+  bottom: { style: 'thin', color: { argb: PALETTE.borderBlack } },
+  right: { style: 'thin', color: { argb: PALETTE.borderBlack } },
 };
 
 const STANDARD_SLOTS = [
@@ -72,10 +61,28 @@ function colLetter(colNumber: number): string {
   return letter;
 }
 
+async function loadHospitalLogoBuffer(): Promise<Buffer | null> {
+  try {
+    const dynFs = await import(/*turbopackIgnore: true*/ 'fs/promises');
+    const rootDir = process.env.APP_DIR || (process as any)['cwd']();
+    const candidates = [
+      path.join(/*turbopackIgnore: true*/ rootDir, 'public', 'Logo RS JEC ORBITA.png'),
+      path.join(/*turbopackIgnore: true*/ rootDir, 'public', 'logo-jec.png'),
+    ];
+    for (const p of candidates) {
+      try {
+        const buf = await dynFs.readFile(p);
+        if (buf && buf.length > 100) return buf;
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
 function formatWitaTime(dt?: Date | string | null, withSeconds = false): string {
-  if (!dt) return '—';
+  if (!dt) return '';
   const d = dt instanceof Date ? dt : new Date(dt);
-  if (isNaN(d.getTime())) return '—';
+  if (isNaN(d.getTime())) return '';
   return d.toLocaleTimeString('id-ID', {
     timeZone: 'Asia/Makassar',
     hour: '2-digit',
@@ -85,10 +92,23 @@ function formatWitaTime(dt?: Date | string | null, withSeconds = false): string 
   }).replace(/\./g, ':');
 }
 
-function formatWitaDateIndo(dt?: Date | string | null): string {
+function formatFullDayDateIndo(dt?: Date | string | null): string {
   if (!dt) return '—';
   const d = dt instanceof Date ? dt : new Date(dt);
-  if (isNaN(d.getTime())) return '—';
+  if (isNaN(d.getTime())) return String(dt);
+  return d.toLocaleDateString('id-ID', {
+    timeZone: 'Asia/Makassar',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+}
+
+function formatShortDateIndo(dt?: Date | string | null): string {
+  if (!dt) return '—';
+  const d = dt instanceof Date ? dt : new Date(dt);
+  if (isNaN(d.getTime())) return String(dt);
   return d.toLocaleDateString('id-ID', {
     timeZone: 'Asia/Makassar',
     day: '2-digit',
@@ -98,7 +118,7 @@ function formatWitaDateIndo(dt?: Date | string | null): string {
 }
 
 function formatDurationMinutes(start?: Date | null, end?: Date | null): string {
-  if (!start || !end) return '—';
+  if (!start || !end) return '';
   const diffMin = Math.max(1, Math.round((end.getTime() - start.getTime()) / 60000));
   if (diffMin >= 60) {
     const h = Math.floor(diffMin / 60);
@@ -116,7 +136,7 @@ function resolveHospitalShiftLabel(startedAt?: Date | null, fallbackShiftName?: 
   if (fallbackShiftName) {
     return fallbackShiftName.toLowerCase().includes('pagi') ? 'Shift Pagi' : 'Shift Malam';
   }
-  return 'Shift Reguler';
+  return 'Shift Patroli';
 }
 
 function cleanSessionNotes(raw?: string | null, status?: string): string {
@@ -124,11 +144,9 @@ function cleanSessionNotes(raw?: string | null, status?: string): string {
     return status === 'completed' ? 'Aman terkendali' : status === 'in_progress' ? 'Sedang berjalan' : '—';
   }
   let text = raw.trim();
-
   if (/\[OTOMATIS DITUTUP SISTEM/i.test(text)) {
-    return 'Ditutup otomatis (>12 jam belum selesai penuh)';
+    return 'Melewati batas 12 jam';
   }
-
   const earlyMatch = text.match(/\[ALASAN BERAKHIR LEBIH AWAL:\s*([^\]]+)\]/i);
   if (earlyMatch) {
     const reason = earlyMatch[1].trim();
@@ -136,17 +154,11 @@ function cleanSessionNotes(raw?: string | null, status?: string): string {
       .replace(/\[ALASAN BERAKHIR LEBIH AWAL:[^\]]+\]/gi, '')
       .replace(/Putaran ronda baru/gi, '')
       .trim();
-    if (reason.toLowerCase() === 'lainnya' && rest) {
-      return `Selesai sebagian: ${rest}`;
-    }
+    if (reason.toLowerCase() === 'lainnya' && rest) return `Selesai sebagian: ${rest}`;
     return rest ? `Selesai sebagian (${reason}: ${rest})` : `Selesai sebagian (${reason})`;
   }
-
-  text = text.replace(/Putaran ronda baru/gi, '').trim();
-  text = text.replace(/\[E2E_AUTO_TEST\]/gi, '').trim();
-  if (!text) {
-    return status === 'completed' ? 'Aman terkendali' : '—';
-  }
+  text = text.replace(/Putaran ronda baru/gi, '').replace(/\[E2E_AUTO_TEST\]/gi, '').trim();
+  if (!text) return status === 'completed' ? 'Aman terkendali' : '—';
   return text;
 }
 
@@ -163,15 +175,22 @@ function getFloorSortRank(floorNameOrCode?: string | null, floorMap?: Map<string
   return 999;
 }
 
-function applyCorporateBanner(
+/**
+ * Renders the exact formal white Hospital Kop Surat + 2-column dotted metadata block
+ * matching `/supervisor/reports/print` ("Cetak Buku"), complete with embedded JEC ORBITA PNG logo!
+ */
+function renderCetakBukuHeader(
   ws: ExcelJS.Worksheet,
+  logoImageId: number | null,
   totalCols: number,
-  reportTitle: string,
-  subtitleMeta: string,
-  orientation: 'landscape' | 'portrait' = 'landscape'
+  documentTitle: string,
+  metaLeft: [string, string][],
+  metaRight: [string, string][],
+  orientation: 'portrait' | 'landscape' = 'landscape'
 ): number {
   const lastCol = colLetter(totalCols);
 
+  ws.views = [{ showGridLines: false }];
   ws.pageSetup = {
     paperSize: 9, // A4
     orientation,
@@ -180,127 +199,459 @@ function applyCorporateBanner(
     fitToHeight: 0,
     horizontalCentered: true,
     margins: {
-      left: 0.3,
-      right: 0.3,
-      top: 0.35,
-      bottom: 0.35,
+      left: 0.35,
+      right: 0.35,
+      top: 0.4,
+      bottom: 0.4,
       header: 0.2,
       footer: 0.2,
     },
   };
 
-  // Row 1: Hospital Name
-  ws.mergeCells(`A1:${lastCol}1`);
-  const r1 = ws.getCell('A1');
-  r1.value = 'RS MATA JEC ORBITA @ MAKASSAR';
-  r1.font = { name: 'Calibri', size: 14, bold: true, color: { argb: COLORS.white } };
-  r1.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.navyDark } };
-  r1.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-  ws.getRow(1).height = 26;
-
-  // Row 2: Report Title
-  ws.mergeCells(`A2:${lastCol}2`);
-  const r2 = ws.getCell('A2');
-  r2.value = reportTitle.toUpperCase();
-  r2.font = { name: 'Calibri', size: 11.5, bold: true, color: { argb: COLORS.white } };
-  r2.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.navyPrimary } };
-  r2.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-  ws.getRow(2).height = 22;
-
-  // Row 3: Metadata Bar
-  ws.mergeCells(`A3:${lastCol}3`);
-  const r3 = ws.getCell('A3');
-  r3.value = subtitleMeta;
-  r3.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.infoText } };
-  r3.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.infoBg } };
-  r3.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-  r3.border = {
-    bottom: { style: 'thin', color: { argb: COLORS.skyAccent } },
-  };
-  ws.getRow(3).height = 19;
-
-  // Row 4: Clean spacer
-  ws.getRow(4).height = 10;
-  return 5;
-}
-
-function styleSectionTitleRow(ws: ExcelJS.Worksheet, rowNum: number, totalCols: number, title: string) {
-  const lastCol = colLetter(totalCols);
-  ws.mergeCells(`A${rowNum}:${lastCol}${rowNum}`);
-  const cell = ws.getCell(`A${rowNum}`);
-  cell.value = title;
-  cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: COLORS.navyPrimary } };
-  cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.infoBg } };
-  cell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-  cell.border = {
-    top: { style: 'thin', color: { argb: COLORS.borderMedium } },
-    bottom: { style: 'thin', color: { argb: COLORS.navyPrimary } },
-    left: { style: 'medium', color: { argb: COLORS.navyPrimary } },
-    right: { style: 'thin', color: { argb: COLORS.borderMedium } },
-  };
-  ws.getRow(rowNum).height = 22;
-}
-
-function styleTableHeaderRow(ws: ExcelJS.Worksheet, rowNum: number, headers: string[], rowHeight = 26) {
-  const row = ws.getRow(rowNum);
-  row.height = rowHeight;
-  headers.forEach((h, idx) => {
-    const cell = row.getCell(idx + 1);
-    cell.value = h;
-    cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.white } };
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.navyPrimary } };
-    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-    cell.border = HEADER_BORDER;
-  });
-}
-
-function applyBadgeCellStyle(cell: ExcelJS.Cell, tone: 'success' | 'warn' | 'danger' | 'neutral') {
-  const map = {
-    success: { bg: COLORS.successBg, fg: COLORS.successText, bold: true },
-    warn: { bg: COLORS.warnBg, fg: COLORS.warnText, bold: true },
-    danger: { bg: COLORS.dangerBg, fg: COLORS.dangerText, bold: true },
-    neutral: { bg: COLORS.neutralBg, fg: COLORS.neutralText, bold: false },
-  }[tone];
-
-  cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: map.bg } };
-  cell.font = { name: 'Calibri', size: 9.5, bold: map.bold, color: { argb: map.fg } };
-}
-
-function styleDataRow(
-  ws: ExcelJS.Worksheet,
-  rowNum: number,
-  values: any[],
-  isOddRow: boolean,
-  alignments?: ('left' | 'center' | 'right')[]
-): ExcelJS.Row {
-  const row = ws.getRow(rowNum);
-  const bgArgb = isOddRow ? COLORS.zebraOdd : COLORS.white;
-  let maxLines = 1;
-
-  values.forEach((val, idx) => {
-    const cell = row.getCell(idx + 1);
-    cell.value = val;
-    cell.font = { name: 'Calibri', size: 9.5, color: { argb: COLORS.textPrimary } };
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgArgb } };
-    cell.border = THIN_BORDER;
-    const horiz = alignments?.[idx] || 'left';
-    cell.alignment = {
-      vertical: 'middle',
-      horizontal: horiz,
-      wrapText: horiz === 'left',
-    };
-
-    if (typeof val === 'string' && val.length > 38 && horiz === 'left') {
-      maxLines = Math.max(maxLines, Math.ceil(val.length / 42));
+  // Paint clean white paper background across header rows
+  for (let r = 1; r <= 7; r++) {
+    for (let c = 1; c <= totalCols; c++) {
+      ws.getRow(r).getCell(c).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: PALETTE.white },
+      };
     }
+  }
+
+  // Row 1 & Row 2: Formal Kop Surat (Logo on Left + Centered Underlined Title + Double Black Rule at Bottom)
+  ws.getRow(1).height = 28;
+  ws.getRow(2).height = 20;
+
+  if (logoImageId !== null) {
+    // Logo RS JEC ORBITA.png native ratio is 2844 x 430 (6.61 : 1) -> 205 x 31 px fits cleanly in top-left!
+    ws.addImage(logoImageId, {
+      tl: { col: 0.12, row: 0.25 } as any,
+      ext: { width: 205, height: 31 },
+    });
+  } else {
+    const fallbackLogo = ws.getCell('A1');
+    fallbackLogo.value = 'JEC ORBITA @ Makassar';
+    fallbackLogo.font = { name: 'Arial', size: 12, bold: true, color: { argb: PALETTE.brandGreen } };
+  }
+
+  // Center Document Title across full sheet width so it's perfectly centered on A4 printout
+  ws.mergeCells(`A1:${lastCol}1`);
+  const titleCell = ws.getCell('A1');
+  titleCell.value = documentTitle.toUpperCase();
+  titleCell.font = {
+    name: 'Arial',
+    size: documentTitle.length > 34 ? 12.5 : 15,
+    bold: true,
+    underline: true,
+    color: { argb: PALETTE.black },
+  };
+  titleCell.alignment = { vertical: 'bottom', horizontal: 'center' };
+
+  ws.mergeCells(`A2:${lastCol}2`);
+  const subCell = ws.getCell('A2');
+  subCell.value = 'RS MATA JEC ORBITA @ MAKASSAR  •  UNIT KEAMANAN (SECURITY PATROL)';
+  subCell.font = {
+    name: 'Arial',
+    size: 9,
+    bold: true,
+    color: { argb: PALETTE.textMuted },
+  };
+  subCell.alignment = { vertical: 'middle', horizontal: 'center' };
+
+  // Classic Cetak Buku bottom border across Row 2
+  for (let c = 1; c <= totalCols; c++) {
+    ws.getRow(2).getCell(c).border = {
+      bottom: { style: 'double', color: { argb: PALETTE.black } },
+    };
+  }
+
+  // Row 3: Breathing spacer
+  ws.getRow(3).height = 10;
+
+  // Rows 4..N: 2-Column Metadata Block with dotted underline on values (exact Cetak Buku layout!)
+  const maxMetaRows = Math.max(metaLeft.length, metaRight.length);
+  const leftLabelEndCol = Math.max(1, Math.min(2, Math.floor(totalCols * 0.18)));
+  const leftValStartCol = leftLabelEndCol + 1;
+  const leftValEndCol = Math.max(leftValStartCol, Math.floor(totalCols * 0.48));
+
+  const rightLabelStartCol = Math.min(totalCols - 1, Math.max(leftValEndCol + 2, Math.ceil(totalCols * 0.58)));
+  const rightLabelEndCol = Math.min(totalCols - 1, rightLabelStartCol + (totalCols >= 11 ? 1 : 0));
+  const rightValStartCol = rightLabelEndCol + 1;
+
+  let curRow = 4;
+  for (let i = 0; i < maxMetaRows; i++) {
+    const rNum = curRow++;
+    const row = ws.getRow(rNum);
+    row.height = 19;
+
+    for (let c = 1; c <= totalCols; c++) {
+      row.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.white } };
+    }
+
+    const leftItem = metaLeft[i];
+    if (leftItem) {
+      if (leftLabelEndCol > 1) {
+        ws.mergeCells(`${colLetter(1)}${rNum}:${colLetter(leftLabelEndCol)}${rNum}`);
+      }
+      if (leftValEndCol > leftValStartCol) {
+        ws.mergeCells(`${colLetter(leftValStartCol)}${rNum}:${colLetter(leftValEndCol)}${rNum}`);
+      }
+      const lbl = ws.getCell(`${colLetter(1)}${rNum}`);
+      lbl.value = leftItem[0];
+      lbl.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: PALETTE.black } };
+      lbl.alignment = { vertical: 'bottom', horizontal: 'left' };
+
+      const val = ws.getCell(`${colLetter(leftValStartCol)}${rNum}`);
+      val.value = leftItem[1];
+      val.font = { name: 'Arial', size: 9.5, bold: false, color: { argb: PALETTE.black } };
+      val.alignment = { vertical: 'bottom', horizontal: 'left' };
+      for (let c = leftValStartCol; c <= leftValEndCol; c++) {
+        row.getCell(c).border = { bottom: { style: 'dotted', color: { argb: PALETTE.black } } };
+      }
+    }
+
+    const rightItem = metaRight[i];
+    if (rightItem && rightValStartCol <= totalCols) {
+      if (rightLabelEndCol > rightLabelStartCol) {
+        ws.mergeCells(`${colLetter(rightLabelStartCol)}${rNum}:${colLetter(rightLabelEndCol)}${rNum}`);
+      }
+      if (totalCols > rightValStartCol) {
+        ws.mergeCells(`${colLetter(rightValStartCol)}${rNum}:${colLetter(totalCols)}${rNum}`);
+      }
+      const rLbl = ws.getCell(`${colLetter(rightLabelStartCol)}${rNum}`);
+      rLbl.value = rightItem[0];
+      rLbl.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: PALETTE.black } };
+      rLbl.alignment = { vertical: 'bottom', horizontal: 'left' };
+
+      const rVal = ws.getCell(`${colLetter(rightValStartCol)}${rNum}`);
+      rVal.value = rightItem[1];
+      rVal.font = { name: 'Arial', size: 9.5, bold: false, color: { argb: PALETTE.black } };
+      rVal.alignment = { vertical: 'bottom', horizontal: 'left' };
+      for (let c = rightValStartCol; c <= totalCols; c++) {
+        row.getCell(c).border = { bottom: { style: 'dotted', color: { argb: PALETTE.black } } };
+      }
+    }
+  }
+
+  const spacerRow = curRow++;
+  ws.getRow(spacerRow).height = 10;
+  return curRow;
+}
+
+/**
+ * Renders the classic 2-column Cetak Buku signature footer at the bottom of a worksheet.
+ */
+function renderCetakBukuSignatures(
+  ws: ExcelJS.Worksheet,
+  startRow: number,
+  totalCols: number,
+  leftTitle: string,
+  leftRoleOrName: string,
+  rightTitle: string,
+  rightRoleOrName: string
+): number {
+  let r = startRow + 1;
+  ws.getRow(r++).height = 12;
+
+  const leftStart = 1;
+  const leftEnd = Math.min(3, Math.max(2, Math.floor(totalCols * 0.28)));
+  const rightStart = Math.max(leftEnd + 2, totalCols - 2);
+  const rightEnd = totalCols;
+
+  // Top label row ("Petugas patroli" | "Mengetahui")
+  ws.mergeCells(`${colLetter(leftStart)}${r}:${colLetter(leftEnd)}${r}`);
+  ws.mergeCells(`${colLetter(rightStart)}${r}:${colLetter(rightEnd)}${r}`);
+  const lTop = ws.getCell(`${colLetter(leftStart)}${r}`);
+  const rTop = ws.getCell(`${colLetter(rightStart)}${r}`);
+  lTop.value = leftTitle;
+  rTop.value = rightTitle;
+  [lTop, rTop].forEach(c => {
+    c.font = { name: 'Arial', size: 10, bold: true, color: { argb: PALETTE.black } };
+    c.alignment = { horizontal: 'center', vertical: 'middle' };
+  });
+  ws.getRow(r).height = 18;
+
+  // 3 blank rows for wet signature
+  for (let s = 0; s < 3; s++) {
+    r++;
+    ws.getRow(r).height = 16;
+  }
+
+  // Signature line row ("SECURITY" | "PJ. SECURITY")
+  r++;
+  ws.mergeCells(`${colLetter(leftStart)}${r}:${colLetter(leftEnd)}${r}`);
+  ws.mergeCells(`${colLetter(rightStart)}${r}:${colLetter(rightEnd)}${r}`);
+  const lBot = ws.getCell(`${colLetter(leftStart)}${r}`);
+  const rBot = ws.getCell(`${colLetter(rightStart)}${r}`);
+  lBot.value = leftRoleOrName;
+  rBot.value = rightRoleOrName;
+  [lBot, rBot].forEach(c => {
+    c.font = { name: 'Arial', size: 10, bold: true, color: { argb: PALETTE.black } };
+    c.alignment = { horizontal: 'center', vertical: 'top' };
+  });
+  for (let c = leftStart; c <= leftEnd; c++) {
+    ws.getRow(r).getCell(c).border = { top: { style: 'thin', color: { argb: PALETTE.black } } };
+  }
+  for (let c = rightStart; c <= rightEnd; c++) {
+    ws.getRow(r).getCell(c).border = { top: { style: 'thin', color: { argb: PALETTE.black } } };
+  }
+  ws.getRow(r).height = 20;
+
+  return r + 1;
+}
+
+function styleFormalHeaderCell(cell: ExcelJS.Cell, text: string) {
+  cell.value = text;
+  cell.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: PALETTE.black } };
+  cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.headerGray } };
+  cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  cell.border = BLACK_THIN_BORDER;
+}
+
+function applyToneFill(cell: ExcelJS.Cell, tone: 'success' | 'warn' | 'danger') {
+  const map = {
+    success: { bg: PALETTE.successBg, fg: PALETTE.successText },
+    warn: { bg: PALETTE.warnBg, fg: PALETTE.warnText },
+    danger: { bg: PALETTE.dangerBg, fg: PALETTE.dangerText },
+  }[tone];
+  cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: map.bg } };
+  cell.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: map.fg } };
+}
+
+/**
+ * Renders the exact 11-column "BUKU PATROLI" table (matching `/supervisor/reports/print` 1:1!)
+ * onto a worksheet for a given session!
+ */
+function populateBukuPatroliSessionSheet(
+  ws: ExcelJS.Worksheet,
+  logoImageId: number | null,
+  session: any,
+  allFloorsWithRooms: any[],
+  schedulesForSlots: any[],
+  totalActiveRooms: number
+) {
+  ws.columns = [
+    { width: 17 },  // A: LOKASI LANTAI (merged per floor!)
+    { width: 32 },  // B: NAMA RUANGAN
+    { width: 9.5 }, // C: JAM
+    { width: 6.5 }, // D: AC ON
+    { width: 6.5 }, // E: AC OFF
+    { width: 6.5 }, // F: LAMPU ON
+    { width: 6.5 }, // G: LAMPU OFF
+    { width: 6.5 }, // H: MUSIC ON
+    { width: 6.5 }, // I: MUSIC OFF
+    { width: 34 },  // J: KETERANGAN (situasi ruangan)
+    { width: 15 },  // K: PARAF PJ. RUANGAN
+  ];
+
+  const effectiveSlot = resolveEffectivePatrolNumber(session, schedulesForSlots);
+  const slotMeta = schedulesForSlots.find((s: any) => s.patrolNumber === effectiveSlot) || STANDARD_SLOTS[effectiveSlot - 1];
+  const shiftLabel = resolveHospitalShiftLabel(session.startedAt, session.shift?.name);
+
+  // Map checks by roomId and roomCodeSnapshot
+  const checksByRoom = new Map<string, any>();
+  const sfByFloor = new Map<string, any>();
+  (session.sessionFloors || []).forEach((sf: any) => {
+    if (sf.floorId) sfByFloor.set(sf.floorId, sf);
+    if (sf.floorCodeSnapshot) sfByFloor.set(String(sf.floorCodeSnapshot).toUpperCase(), sf);
+    if (sf.floor?.code) sfByFloor.set(String(sf.floor.code).toUpperCase(), sf);
+
+    (sf.patrolChecks || []).forEach((chk: any) => {
+      if (chk.roomId) checksByRoom.set(chk.roomId, chk);
+      if (chk.roomCodeSnapshot) checksByRoom.set(String(chk.roomCodeSnapshot).toUpperCase(), chk);
+    });
   });
 
-  row.height = Math.min(54, Math.max(20, maxLines * 15 + 5));
-  return row;
+  let checkedTotal = 0;
+  allFloorsWithRooms.forEach(fl => {
+    fl.rooms.forEach((rm: any) => {
+      if (checksByRoom.has(rm.id) || checksByRoom.has(String(rm.code).toUpperCase())) {
+        checkedTotal++;
+      }
+    });
+  });
+
+  const qrCount = (session.sessionFloors || []).filter((sf: any) => sf.qrValidated).length;
+  const startTimeStr = formatWitaTime(session.startedAt) || slotMeta.startTime;
+  const endTimeStr = session.completedAt ? formatWitaTime(session.completedAt) : (session.status === 'in_progress' ? 'Berjalan' : '—');
+  const statusSuffix =
+    session.status === 'completed'
+      ? `Selesai Lengkap (${checkedTotal}/${totalActiveRooms} Ruang • ${qrCount}/${allFloorsWithRooms.length} QR)`
+      : session.status === 'in_progress'
+        ? `Sedang Berjalan (${checkedTotal}/${totalActiveRooms} Ruang)`
+        : `Selesai Sebagian (${checkedTotal}/${totalActiveRooms} Ruang)`;
+
+  let curRow = renderCetakBukuHeader(
+    ws,
+    logoImageId,
+    11,
+    'BUKU PATROLI',
+    [
+      ['Nama Petugas :', `${session.user?.name || 'Petugas Security'}${session.user?.employeeId ? ` (${session.user.employeeId})` : ''}`],
+      ['Hari / Tanggal :', formatFullDayDateIndo(session.startedAt || session.patrolDate)],
+    ],
+    [
+      ['PERIODE :', `${shiftLabel} (${slotMeta.startTime} - ${slotMeta.endTime} WITA) • Aktual: ${startTimeStr} - ${endTimeStr}`],
+      ['Patroli ke :', `${effectiveSlot} — ${statusSuffix}`],
+    ],
+    'portrait'
+  );
+
+  // 2-Row Merged Header (exact Cetak Buku structure!)
+  const hdrTop = curRow++;
+  const hdrSub = curRow++;
+  ws.getRow(hdrTop).height = 20;
+  ws.getRow(hdrSub).height = 18;
+
+  ws.mergeCells(`A${hdrTop}:A${hdrSub}`);
+  ws.mergeCells(`B${hdrTop}:B${hdrSub}`);
+  ws.mergeCells(`C${hdrTop}:C${hdrSub}`);
+  ws.mergeCells(`D${hdrTop}:E${hdrTop}`);
+  ws.mergeCells(`F${hdrTop}:G${hdrTop}`);
+  ws.mergeCells(`H${hdrTop}:I${hdrTop}`);
+  ws.mergeCells(`J${hdrTop}:J${hdrSub}`);
+  ws.mergeCells(`K${hdrTop}:K${hdrSub}`);
+
+  styleFormalHeaderCell(ws.getCell(`A${hdrTop}`), 'LOKASI LANTAI');
+  styleFormalHeaderCell(ws.getCell(`B${hdrTop}`), 'NAMA RUANGAN');
+  styleFormalHeaderCell(ws.getCell(`C${hdrTop}`), 'JAM');
+  styleFormalHeaderCell(ws.getCell(`D${hdrTop}`), 'AC');
+  styleFormalHeaderCell(ws.getCell(`F${hdrTop}`), 'LAMPU');
+  styleFormalHeaderCell(ws.getCell(`H${hdrTop}`), 'MUSIC');
+  styleFormalHeaderCell(ws.getCell(`J${hdrTop}`), 'KETERANGAN (situasi ruangan)');
+  styleFormalHeaderCell(ws.getCell(`K${hdrTop}`), 'PARAF PJ. RUANGAN');
+
+  styleFormalHeaderCell(ws.getCell(`D${hdrSub}`), 'ON');
+  styleFormalHeaderCell(ws.getCell(`E${hdrSub}`), 'OFF');
+  styleFormalHeaderCell(ws.getCell(`F${hdrSub}`), 'ON');
+  styleFormalHeaderCell(ws.getCell(`G${hdrSub}`), 'OFF');
+  styleFormalHeaderCell(ws.getCell(`H${hdrSub}`), 'ON');
+  styleFormalHeaderCell(ws.getCell(`I${hdrSub}`), 'OFF');
+
+  // Ensure all merged border cells in header have crisp black borders
+  for (let r = hdrTop; r <= hdrSub; r++) {
+    for (let c = 1; c <= 11; c++) {
+      ws.getRow(r).getCell(c).border = BLACK_THIN_BORDER;
+      ws.getRow(r).getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.headerGray } };
+    }
+  }
+
+  ws.views = [{ state: 'frozen', ySplit: hdrSub, showGridLines: false }];
+  ws.pageSetup.printTitlesRow = `${hdrTop}:${hdrSub}`;
+
+  // Render all 12 floors & 134 rooms (ordered Lantai 11 -> SB or SB -> Lantai 11; physical SB -> Lantai 11)
+  for (const fl of allFloorsWithRooms) {
+    if (!fl.rooms || fl.rooms.length === 0) continue;
+    const sf = sfByFloor.get(fl.id) || sfByFloor.get(String(fl.code).toUpperCase());
+    const floorStartRow = curRow;
+
+    fl.rooms.forEach((rm: any, idx: number) => {
+      const rNum = curRow++;
+      const row = ws.getRow(rNum);
+      const chk = checksByRoom.get(rm.id) || checksByRoom.get(String(rm.code).toUpperCase());
+
+      const acOn = rm.hasAc && chk?.acStatus === 'on' ? '✓' : '';
+      const acOff = rm.hasAc && chk?.acStatus === 'off' ? '✓' : '';
+      const lightOn = chk?.lightStatus === 'on' ? '✓' : '';
+      const lightOff = chk?.lightStatus === 'off' ? '✓' : '';
+      const rawMusic = (chk?.checklistValues as any)?.['Music'] || (chk?.checklistValues as any)?.['music'];
+      const musicOn = rm.hasMusic && rawMusic === 'on' ? '✓' : '';
+      const musicOff = rm.hasMusic && rawMusic === 'off' ? '✓' : '';
+
+      const remarkText = chk?.remarks && chk.remarks.trim() && chk.remarks.trim() !== '-'
+        ? chk.remarks.trim()
+        : (chk?.condition === 'finding' ? 'Ada temuan kendala' : '');
+
+      const values = [
+        idx === 0 ? `${fl.name}${sf?.qrValidated ? '\n(QR ✓)' : ''}` : '',
+        rm.name,
+        chk ? formatWitaTime(chk.checkedAt) : '',
+        acOn,
+        acOff,
+        lightOn,
+        lightOff,
+        musicOn,
+        musicOff,
+        remarkText,
+        '',
+      ];
+
+      values.forEach((val, cIdx) => {
+        const cell = row.getCell(cIdx + 1);
+        cell.value = val;
+        cell.font = {
+          name: 'Arial',
+          size: cIdx >= 3 && cIdx <= 8 ? 11 : 9.5,
+          bold: cIdx === 0 || (cIdx >= 3 && cIdx <= 8),
+          color: { argb: PALETTE.black },
+        };
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: {
+            argb:
+              cIdx === 0
+                ? PALETTE.floorCellGray
+                : (!rm.hasAc && (cIdx === 3 || cIdx === 4)) || (!rm.hasMusic && (cIdx === 7 || cIdx === 8))
+                  ? PALETTE.disabledCell
+                  : PALETTE.white,
+          },
+        };
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: cIdx === 1 || cIdx === 9 ? 'left' : 'center',
+          wrapText: cIdx === 0 || cIdx === 1 || cIdx === 9,
+        };
+        cell.border = BLACK_THIN_BORDER;
+      });
+
+      if (chk?.condition === 'finding') {
+        applyToneFill(row.getCell(10), 'warn');
+        row.getCell(10).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+      }
+
+      row.height = remarkText.length > 36 ? 26 : 18.5;
+    });
+
+    const floorEndRow = curRow - 1;
+    if (floorEndRow > floorStartRow) {
+      ws.mergeCells(`A${floorStartRow}:A${floorEndRow}`);
+      const mergedFloorCell = ws.getCell(`A${floorStartRow}`);
+      mergedFloorCell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      mergedFloorCell.font = { name: 'Arial', size: 10, bold: true, color: { argb: PALETTE.black } };
+      mergedFloorCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.floorCellGray } };
+    }
+  }
+
+  // Optional Session Notes Box
+  const cleanedNotes = cleanSessionNotes(session.notes, session.status);
+  if (cleanedNotes && cleanedNotes !== 'Aman terkendali' && cleanedNotes !== '—') {
+    curRow++;
+    ws.mergeCells(`A${curRow}:K${curRow}`);
+    const noteCell = ws.getCell(`A${curRow}`);
+    noteCell.value = `Catatan Sesi Patroli: ${cleanedNotes}`;
+    noteCell.font = { name: 'Arial', size: 9.5, italic: true, color: { argb: PALETTE.textDark } };
+    noteCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.subHeaderGray } };
+    noteCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    for (let c = 1; c <= 11; c++) ws.getRow(curRow).getCell(c).border = BLACK_THIN_BORDER;
+    ws.getRow(curRow).height = 20;
+  }
+
+  // Official Cetak Buku Signatures
+  renderCetakBukuSignatures(
+    ws,
+    curRow,
+    11,
+    'Petugas patroli',
+    session.user?.name ? `${session.user.name.toUpperCase()} (SECURITY)` : 'SECURITY',
+    'Mengetahui',
+    'PJ. SECURITY'
+  );
 }
 
 // ============================================================================
-// MAIN EXCEL EXPORT ROUTE HANDLER
+// MAIN GET HANDLER
 // ============================================================================
 export async function GET(request: NextRequest) {
   const auth = await getAuthUser();
@@ -311,17 +662,17 @@ export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const sessionId = searchParams.get('sessionId');
-    const printedAtStr = new Date().toLocaleString('id-ID', {
-      timeZone: 'Asia/Makassar',
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }) + ' WITA';
+    const printedAtStr =
+      new Date().toLocaleString('id-ID', {
+        timeZone: 'Asia/Makassar',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      }) + ' WITA';
 
-    // Load physical floors & schedules once for canonical ordering & 3h slot mapping
-    const [allFloorsWithRooms, dbSchedules] = await Promise.all([
+    const [allFloorsWithRooms, dbSchedules, logoBuf] = await Promise.all([
       prisma.floor.findMany({
         where: { isActive: true },
         include: {
@@ -336,6 +687,7 @@ export async function GET(request: NextRequest) {
         where: { isActive: true },
         orderBy: { patrolNumber: 'asc' },
       }),
+      loadHospitalLogoBuffer(),
     ]);
 
     const schedulesForSlots = dbSchedules.length >= 8 ? dbSchedules : STANDARD_SLOTS;
@@ -349,6 +701,14 @@ export async function GET(request: NextRequest) {
       floorSortMap.set(fl.code.toUpperCase(), rank);
       floorSortMap.set(fl.name.toUpperCase(), rank);
     });
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'RS Mata JEC ORBITA - Security Patrol';
+    wb.created = new Date();
+
+    const logoImageId = logoBuf
+      ? wb.addImage({ buffer: logoBuf as any, extension: 'png' })
+      : null;
 
     // ========================================================================
     // MODE A: SINGLE SESSION PATROL LOGBOOK (?sessionId=...)
@@ -386,272 +746,101 @@ export async function GET(request: NextRequest) {
       }
 
       const effectiveSlot = resolveEffectivePatrolNumber(session, schedulesForSlots);
-      const slotMeta = schedulesForSlots.find(s => s.patrolNumber === effectiveSlot) || STANDARD_SLOTS[effectiveSlot - 1];
-      const sortedSessionFloors = [...session.sessionFloors].sort(
-        (a, b) =>
-          getFloorSortRank(a.floor?.code || a.floorNameSnapshot, floorSortMap) -
-          getFloorSortRank(b.floor?.code || b.floorNameSnapshot, floorSortMap)
-      );
-
-      // Deduplicate & physically sort all checks in session
-      const uniqueRoomChecksMap = new Map<string, any>();
-      sortedSessionFloors.forEach(sf => {
-        sf.patrolChecks.forEach(c => {
-          const key = c.roomId || c.roomCodeSnapshot || c.id;
-          uniqueRoomChecksMap.set(key, {
-            ...c,
-            floorCode: sf.floor?.code || sf.floorCodeSnapshot || '',
-            floorSort: getFloorSortRank(sf.floor?.code || c.floorNameSnapshot, floorSortMap),
-          });
-        });
-      });
-
-      const allChecks = Array.from(uniqueRoomChecksMap.values()).sort((a, b) => {
-        if (a.floorSort !== b.floorSort) return a.floorSort - b.floorSort;
-        const ordA = a.room?.patrolOrder ?? a.roomOrderSnapshot ?? 999;
-        const ordB = b.room?.patrolOrder ?? b.roomOrderSnapshot ?? 999;
-        if (ordA !== ordB) return ordA - ordB;
-        return String(a.roomCodeSnapshot || '').localeCompare(String(b.roomCodeSnapshot || ''), undefined, { numeric: true });
-      });
-
-      const checkedCount = allChecks.length;
-      const qrVerifiedCount = sortedSessionFloors.filter(sf => sf.qrValidated).length;
-      const doneFloorsCount = sortedSessionFloors.filter(sf => sf.status === 'completed').length;
-      let complianceRate = totalActiveRooms > 0 ? Math.min(100, Math.round((checkedCount / totalActiveRooms) * 100)) : 100;
-      if (session.status === 'completed' && checkedCount >= totalActiveRooms) complianceRate = 100;
-
       const sessionDateIso = session.startedAt
         ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(session.startedAt)
         : session.patrolDate.toISOString().split('T')[0];
-      const startWita = formatWitaTime(session.startedAt);
-      const endWita = session.completedAt ? formatWitaTime(session.completedAt) : (session.status === 'in_progress' ? 'Sedang Berjalan' : '—');
-      const durationStr = formatDurationMinutes(session.startedAt, session.completedAt);
-      const shiftLabel = resolveHospitalShiftLabel(session.startedAt, session.shift?.name);
-      const statusDisplay =
-        session.status === 'completed'
-          ? 'SELESAI LENGKAP (100%)'
-          : session.status === 'in_progress'
-            ? 'SEDANG BERJALAN'
-            : 'SELESAI SEBAGIAN (TIDAK LENGKAP)';
 
-      const wb = new ExcelJS.Workbook();
-      wb.creator = 'Security Patrol System - RS Mata JEC ORBITA';
-      wb.created = new Date();
+      // Sheet 1: Exact Cetak Buku Patroli
+      const wsBuku = wb.addWorksheet(`Buku Patroli #${effectiveSlot}`);
+      populateBukuPatroliSessionSheet(wsBuku, logoImageId, session, allFloorsWithRooms, schedulesForSlots, totalActiveRooms);
 
-      // Sheet 1: Buku Mutasi Sesi
-      const ws = wb.addWorksheet(`Patroli #${effectiveSlot} (${sessionDateIso})`);
-      ws.columns = [
-        { width: 6 },  // A: No
-        { width: 17 }, // B: Lantai
-        { width: 12 }, // C: Kode
-        { width: 28 }, // D: Nama Ruangan
-        { width: 11 }, // E: AC
-        { width: 11 }, // F: Lampu
-        { width: 11 }, // G: Musik
-        { width: 18 }, // H: Kondisi
-        { width: 32 }, // I: Catatan
-        { width: 14 }, // J: Waktu WITA
-        { width: 20 }, // K: Petugas
-      ];
-
-      let curRow = applyCorporateBanner(
-        ws,
-        11,
-        `BUKU MUTASI PATROLI KEAMANAN — PATROLI #${effectiveSlot} (${slotMeta.startTime}–${slotMeta.endTime} WITA)`,
-        `Tanggal: ${formatWitaDateIndo(session.startedAt || session.patrolDate)}  •  ${shiftLabel}  •  Petugas: ${session.user?.name || 'Petugas'} (${session.user?.employeeId || '-'})  •  Dicetak: ${printedAtStr}`,
-        'landscape'
-      );
-
-      // Session Summary Info Card (2 side-by-side key-value blocks)
-      styleSectionTitleRow(ws, curRow++, 11, 'I. RINGKASAN EKSEKUTIF SESI PATROLI');
-
-      const infoPairs: [string, string, string, string, ('success' | 'warn' | 'danger' | 'neutral')?][] = [
-        ['Nomor Sesi & Slot Waktu', `Patroli #${effectiveSlot} (${slotMeta.startTime} – ${slotMeta.endTime} WITA)`, 'Status Sesi Patroli', statusDisplay, session.status === 'completed' ? 'success' : session.status === 'in_progress' ? 'warn' : 'danger'],
-        ['Tanggal & Shift RS', `${formatWitaDateIndo(session.startedAt || session.patrolDate)} • ${shiftLabel}`, 'Tingkat Kepatuhan Ruangan', `${complianceRate}% (${checkedCount}/${totalActiveRooms} Ruangan)`, complianceRate >= 100 ? 'success' : complianceRate >= 75 ? 'warn' : 'danger'],
-        ['Waktu Mulai – Selesai', `${startWita} s/d ${endWita} WITA (${durationStr})`, 'Cakupan Lantai & Barcode QR', `${doneFloorsCount}/${totalActiveFloors} Lantai Selesai • ${qrVerifiedCount}/${totalActiveFloors} QR Valid`, qrVerifiedCount >= totalActiveFloors ? 'success' : 'warn'],
-        ['Petugas Pelaksana', `${session.user?.name || 'Petugas'} (NIK: ${session.user?.employeeId || '-'})`, 'Temuan & Catatan Sesi', `${session.findings.length} Temuan • ${cleanSessionNotes(session.notes, session.status)}`, session.findings.length > 0 ? 'warn' : 'neutral'],
-      ];
-
-      infoPairs.forEach((pair) => {
-        const rowNum = curRow++;
-        ws.mergeCells(`A${rowNum}:C${rowNum}`);
-        ws.mergeCells(`D${rowNum}:F${rowNum}`);
-        ws.mergeCells(`G${rowNum}:H${rowNum}`);
-        ws.mergeCells(`I${rowNum}:K${rowNum}`);
-
-        const cLabel1 = ws.getCell(`A${rowNum}`);
-        const cVal1 = ws.getCell(`D${rowNum}`);
-        const cLabel2 = ws.getCell(`G${rowNum}`);
-        const cVal2 = ws.getCell(`I${rowNum}`);
-
-        cLabel1.value = pair[0];
-        cVal1.value = pair[1];
-        cLabel2.value = pair[2];
-        cVal2.value = pair[3];
-
-        [cLabel1, cLabel2].forEach(c => {
-          c.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.textMuted } };
-          c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.zebraOdd } };
-          c.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-        });
-        [cVal1, cVal2].forEach(c => {
-          c.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.textPrimary } };
-          c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.white } };
-          c.alignment = { vertical: 'middle', horizontal: 'left', indent: 1, wrapText: true };
-        });
-
-        if (pair[4] && pair[4] !== 'neutral') {
-          applyBadgeCellStyle(cVal2, pair[4]);
-          cVal2.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-        }
-
-        for (let col = 1; col <= 11; col++) {
-          ws.getRow(rowNum).getCell(col).border = THIN_BORDER;
-        }
-        ws.getRow(rowNum).height = 21;
-      });
-
-      curRow++; // Blank spacer row
-
-      // Section II: Detailed Room Checks Table
-      styleSectionTitleRow(ws, curRow++, 11, 'II. LOG RINCIAN PEMERIKSAAN RUANGAN PER LANTAI (URUTAN FISIK GEDUNG)');
-      const tableHeaderRow = curRow++;
-      styleTableHeaderRow(ws, tableHeaderRow, [
-        'No',
-        'Lantai',
-        'Kode',
-        'Nama Ruangan',
-        'AC',
-        'Lampu',
-        'Musik',
-        'Kondisi Ruangan',
-        'Catatan Pemeriksaan',
-        'Jam Cek (WITA)',
-        'Petugas Pemeriksa',
-      ]);
-
-      ws.views = [{ state: 'frozen', ySplit: tableHeaderRow }];
-      ws.autoFilter = {
-        from: { row: tableHeaderRow, column: 1 },
-        to: { row: tableHeaderRow + Math.max(1, allChecks.length), column: 11 },
-      };
-
-      if (allChecks.length === 0) {
-        const emptyRow = styleDataRow(ws, curRow++, ['—', 'Belum ada data pemeriksaan ruangan pada sesi ini', '', '', '', '', '', '', '', '', ''], false);
-        ws.mergeCells(`B${emptyRow.number}:K${emptyRow.number}`);
-      } else {
-        allChecks.forEach((c, idx) => {
-          const acLabel = c.acStatus === 'on' ? 'ON' : c.acStatus === 'off' ? 'OFF' : 'T/A';
-          const lightLabel = c.lightStatus === 'on' ? 'ON' : 'OFF';
-          const rawMusic = (c.checklistValues as any)?.['Music'] || (c.checklistValues as any)?.['music'];
-          const musicLabel = rawMusic === 'on' ? 'ON' : rawMusic === 'off' ? 'OFF' : (c.room?.hasMusic ? '—' : 'T/A');
-          const isFinding = c.condition === 'finding';
-          const condLabel = isFinding ? '! Ada Temuan' : '✓ Normal / Aman';
-
-          const r = styleDataRow(
-            ws,
-            curRow++,
-            [
-              idx + 1,
-              c.floorNameSnapshot,
-              c.roomCodeSnapshot,
-              c.roomNameSnapshot,
-              acLabel,
-              lightLabel,
-              musicLabel,
-              condLabel,
-              c.remarks && c.remarks.trim() ? c.remarks.trim() : '—',
-              formatWitaTime(c.checkedAt, true),
-              c.user?.name || session.user?.name || 'Petugas',
-            ],
-            idx % 2 === 1,
-            ['center', 'left', 'center', 'left', 'center', 'center', 'center', 'center', 'left', 'center', 'left']
-          );
-
-          applyBadgeCellStyle(r.getCell(8), isFinding ? 'warn' : 'success');
-          if (acLabel === 'T/A') r.getCell(5).font = { name: 'Calibri', size: 9, color: { argb: COLORS.textMuted } };
-          if (musicLabel === 'T/A') r.getCell(7).font = { name: 'Calibri', size: 9, color: { argb: COLORS.textMuted } };
-        });
-      }
-
-      // Signature Footer Block
-      curRow += 2;
-      ws.mergeCells(`B${curRow}:D${curRow}`);
-      ws.mergeCells(`I${curRow}:K${curRow}`);
-      ws.getCell(`B${curRow}`).value = 'Dilaporkan Oleh (Petugas Security),';
-      ws.getCell(`I${curRow}`).value = 'Diperiksa & Disetujui Oleh (Security PJ / Supervisor),';
-      [ws.getCell(`B${curRow}`), ws.getCell(`I${curRow}`)].forEach(c => {
-        c.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.textPrimary } };
-        c.alignment = { horizontal: 'center', vertical: 'middle' };
-      });
-      curRow += 4;
-      ws.mergeCells(`B${curRow}:D${curRow}`);
-      ws.mergeCells(`I${curRow}:K${curRow}`);
-      ws.getCell(`B${curRow}`).value = `( ${session.user?.name || 'Petugas Security'} )`;
-      ws.getCell(`I${curRow}`).value = '( ............................................ )';
-      [ws.getCell(`B${curRow}`), ws.getCell(`I${curRow}`)].forEach(c => {
-        c.font = { name: 'Calibri', size: 9.5, bold: true, underline: true, color: { argb: COLORS.textPrimary } };
-        c.alignment = { horizontal: 'center', vertical: 'middle' };
-      });
-
-      // Sheet 2: Temuan Sesi
+      // Sheet 2: Temuan Kendala (jika ada atau ringkas Nihil)
       const wsFind = wb.addWorksheet('Temuan Kendala');
       wsFind.columns = [
+        { width: 6 },
         { width: 16 },
-        { width: 16 },
+        { width: 14 },
         { width: 18 },
         { width: 26 },
         { width: 16 },
         { width: 42 },
+        { width: 18 },
         { width: 20 },
-        { width: 22 },
       ];
-      let fRow = applyCorporateBanner(
+      let fRow = renderCetakBukuHeader(
         wsFind,
-        8,
-        `DAFTAR TEMUAN KENDALA LAPANGAN — PATROLI #${effectiveSlot}`,
-        `Tanggal: ${formatWitaDateIndo(session.startedAt || session.patrolDate)}  •  Petugas: ${session.user?.name || 'Petugas'}  •  Total Temuan: ${session.findings.length}`,
+        logoImageId,
+        9,
+        'DAFTAR TEMUAN KENDALA PATROLI',
+        [
+          ['Nama Petugas :', session.user?.name || 'Petugas Security'],
+          ['Hari / Tanggal :', formatFullDayDateIndo(session.startedAt || session.patrolDate)],
+        ],
+        [
+          ['Patroli ke :', `${effectiveSlot}`],
+          ['Total Temuan :', `${session.findings.length} Laporan`],
+        ],
         'landscape'
       );
-      const fHeaderRow = fRow++;
-      styleTableHeaderRow(wsFind, fHeaderRow, [
-        'No Tiket',
-        'Jam Lapor (WITA)',
-        'Lantai',
-        'Ruangan',
-        'Kategori',
-        'Deskripsi Kendala',
-        'Status Penanganan',
-        'Petugas Pelapor',
-      ]);
-      wsFind.views = [{ state: 'frozen', ySplit: fHeaderRow }];
+
+      const fHdr = fRow++;
+      wsFind.getRow(fHdr).height = 24;
+      ['NO', 'NO. TIKET', 'JAM (WITA)', 'LANTAI', 'RUANGAN', 'KATEGORI', 'DESKRIPSI KENDALA', 'STATUS', 'PELAPOR'].forEach((h, i) => {
+        styleFormalHeaderCell(wsFind.getRow(fHdr).getCell(i + 1), h);
+      });
+      wsFind.views = [{ state: 'frozen', ySplit: fHdr, showGridLines: false }];
 
       if (session.findings.length === 0) {
-        const r = styleDataRow(wsFind, fRow++, ['NIHIL', 'Tidak ditemukan kendala fasilitas/keamanan pada sesi patroli ini (Situasi Aman Terkendali).', '', '', '', '', '', ''], false, ['center', 'left']);
-        wsFind.mergeCells(`B${r.number}:H${r.number}`);
-        applyBadgeCellStyle(r.getCell(1), 'success');
+        const r = wsFind.getRow(fRow++);
+        r.height = 22;
+        wsFind.mergeCells(`B${r.number}:I${r.number}`);
+        r.getCell(1).value = '—';
+        r.getCell(2).value = 'NIHIL — Tidak ditemukan kendala fasilitas/keamanan pada sesi patroli ini (Situasi Aman Terkendali).';
+        for (let c = 1; c <= 9; c++) {
+          r.getCell(c).border = BLACK_THIN_BORDER;
+          r.getCell(c).font = { name: 'Arial', size: 9.5, color: { argb: PALETTE.textDark } };
+          r.getCell(c).alignment = { vertical: 'middle', horizontal: c === 1 ? 'center' : 'left' };
+        }
       } else {
         session.findings.forEach((f, idx) => {
-          const statusLabel = f.status === 'resolved' ? 'SELESAI' : f.status === 'in_progress' ? 'DALAM PROSES' : 'BARU (OPEN)';
-          const r = styleDataRow(
-            wsFind,
-            fRow++,
-            [
-              f.findingNumber,
-              formatWitaTime(f.createdAt),
-              f.floorNameSnapshot || '—',
-              f.roomNameSnapshot || f.room?.name || '—',
-              String(f.category || '').toUpperCase(),
-              f.description,
-              statusLabel,
-              f.user?.name || session.user?.name || 'Petugas',
-            ],
-            idx % 2 === 1,
-            ['center', 'center', 'left', 'left', 'center', 'left', 'center', 'left']
-          );
-          applyBadgeCellStyle(r.getCell(7), f.status === 'resolved' ? 'success' : f.status === 'in_progress' ? 'warn' : 'danger');
+          const r = wsFind.getRow(fRow++);
+          r.height = 21;
+          const stLabel = f.status === 'resolved' ? 'SELESAI' : f.status === 'in_progress' ? 'PROSES' : 'BARU';
+          const vals = [
+            idx + 1,
+            f.findingNumber,
+            formatWitaTime(f.createdAt),
+            f.floorNameSnapshot || '—',
+            f.roomNameSnapshot || f.room?.name || '—',
+            String(f.category || '').toUpperCase(),
+            f.description,
+            stLabel,
+            f.user?.name || session.user?.name || 'Petugas',
+          ];
+          vals.forEach((v, i) => {
+            const cell = r.getCell(i + 1);
+            cell.value = v;
+            cell.font = { name: 'Arial', size: 9.5, color: { argb: PALETTE.black } };
+            cell.border = BLACK_THIN_BORDER;
+            cell.alignment = {
+              vertical: 'middle',
+              horizontal: [0, 1, 2, 5, 7].includes(i) ? 'center' : 'left',
+              wrapText: i === 6,
+            };
+          });
+          applyToneFill(r.getCell(8), f.status === 'resolved' ? 'success' : f.status === 'in_progress' ? 'warn' : 'danger');
         });
       }
+
+      renderCetakBukuSignatures(
+        wsFind,
+        fRow,
+        9,
+        'Petugas patroli',
+        session.user?.name ? `${session.user.name.toUpperCase()} (SECURITY)` : 'SECURITY',
+        'Mengetahui',
+        'PJ. SECURITY'
+      );
 
       const buffer = await wb.xlsx.writeBuffer();
       const filenameSession = `Buku_Patroli_${effectiveSlot}_${sessionDateIso}.xlsx`;
@@ -693,7 +882,7 @@ export async function GET(request: NextRequest) {
     if (type === 'daily') {
       startDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
       endDate = new Date(Date.UTC(year, month - 1, day, 23, 59, 59, 999));
-      periodLabel = `Harian (${dateParam})`;
+      periodLabel = formatFullDayDateIndo(new Date(Date.UTC(year, month - 1, day, 4, 0, 0)));
       filenameSuffix = `Harian_${dateParam}`;
     } else if (type === 'weekly') {
       const target = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
@@ -713,21 +902,20 @@ export async function GET(request: NextRequest) {
     } else if (type === 'compliance') {
       startDate = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
       endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
-      periodLabel = `Bulanan — ${targetMonthName} ${year}`;
+      periodLabel = `01 s/d ${new Date(year, month, 0).getDate()} ${targetMonthName} ${year}`;
       filenameSuffix = `Kepatuhan_Bulanan_${year}_${String(month).padStart(2, '0')}`;
     } else if (type === 'ranking') {
       startDate = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
       endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
-      periodLabel = `Bulanan — ${targetMonthName} ${year}`;
+      periodLabel = `Bulan ${targetMonthName} ${year}`;
       filenameSuffix = `Peringkat_Kinerja_${year}_${String(month).padStart(2, '0')}`;
     } else {
       startDate = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
       endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
-      periodLabel = `Bulanan — ${targetMonthName} ${year}`;
+      periodLabel = `Bulan ${targetMonthName} ${year}`;
       filenameSuffix = `Bulanan_${year}_${String(month).padStart(2, '0')}`;
     }
 
-    // WITA UTC+8 exact timestamp bounds corresponding to [startDate 00:00 WITA .. endDate 23:59:59 WITA]
     const witaRangeStartUtc = new Date(startDate.getTime() - 8 * 3600 * 1000);
     const witaRangeEndUtc = new Date(endDate.getTime() - 8 * 3600 * 1000);
 
@@ -754,7 +942,7 @@ export async function GET(request: NextRequest) {
               patrolChecks: {
                 include: {
                   user: { select: { name: true, employeeId: true } },
-                  room: { select: { hasMusic: true, patrolOrder: true } },
+                  room: { select: { hasAc: true, hasLight: true, hasMusic: true, patrolOrder: true } },
                 },
               },
             },
@@ -809,16 +997,12 @@ export async function GET(request: NextRequest) {
               id: true,
               status: true,
               sessionFloors: {
-                select: {
-                  _count: { select: { patrolChecks: true } },
-                },
+                select: { _count: { select: { patrolChecks: true } } },
               },
             },
           },
           findings: {
-            where: {
-              createdAt: { gte: monthWitaStartUtc, lte: monthWitaEndUtc },
-            },
+            where: { createdAt: { gte: monthWitaStartUtc, lte: monthWitaEndUtc } },
             select: { id: true },
           },
           achievements: { select: { badge: true } },
@@ -826,7 +1010,6 @@ export async function GET(request: NextRequest) {
       }),
     ]);
 
-    // Filter sessions by 2-shift model (Shift Pagi 07:00-19:00, Shift Malam 19:00-07:00)
     const sessions = rawSessions.filter(s => {
       if (shiftParam === 'all') return true;
       const shiftLabel = resolveHospitalShiftLabel(s.startedAt, s.shift?.name).toLowerCase();
@@ -837,310 +1020,32 @@ export async function GET(request: NextRequest) {
 
     const shiftDisplayLabel =
       shiftParam === 'pagi'
-        ? 'Shift Pagi (07:00–19:00 WITA)'
+        ? 'Shift Pagi (07:00 – 19:00 WITA)'
         : shiftParam === 'malam'
-          ? 'Shift Malam (19:00–07:00 WITA)'
+          ? 'Shift Malam (19:00 – 07:00 WITA)'
           : 'Semua Shift (Pagi & Malam)';
 
-    // Flatten & deduplicate checks per session + sort physically by (date, slot, floorSortOrder, roomOrder)
-    interface FlatCheckRow {
-      dateWita: string;
-      slotNum: number;
-      shiftName: string;
-      officer: string;
-      officerId: string;
-      floorName: string;
-      floorSort: number;
-      roomOrder: number;
-      roomCode: string;
-      roomName: string;
-      acLabel: string;
-      lightLabel: string;
-      musicLabel: string;
-      isFinding: boolean;
-      conditionLabel: string;
-      remarks: string;
-      timeWita: string;
-    }
-
-    const flatChecks: FlatCheckRow[] = [];
-    for (const s of sessions) {
-      const dateWita = s.startedAt
-        ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(s.startedAt)
-        : s.patrolDate.toISOString().split('T')[0];
-      const slotNum = resolveEffectivePatrolNumber(s, schedulesForSlots);
-      const shiftName = resolveHospitalShiftLabel(s.startedAt, s.shift?.name);
-
-      const seenInSess = new Set<string>();
-      for (const sf of s.sessionFloors) {
-        const floorSort = getFloorSortRank(sf.floor?.code || sf.floor?.name, floorSortMap);
-        for (const c of sf.patrolChecks) {
-          const uniqKey = c.roomId || c.roomCodeSnapshot || c.id;
-          if (seenInSess.has(uniqKey)) continue;
-          seenInSess.add(uniqKey);
-
-          const acLabel = c.acStatus === 'on' ? 'ON' : c.acStatus === 'off' ? 'OFF' : 'T/A';
-          const lightLabel = c.lightStatus === 'on' ? 'ON' : 'OFF';
-          const rawMusic = (c.checklistValues as any)?.['Music'] || (c.checklistValues as any)?.['music'];
-          const musicLabel = rawMusic === 'on' ? 'ON' : rawMusic === 'off' ? 'OFF' : (c.room?.hasMusic ? '—' : 'T/A');
-          const isFinding = c.condition === 'finding';
-
-          flatChecks.push({
-            dateWita,
-            slotNum,
-            shiftName,
-            officer: c.user?.name || s.user?.name || 'Petugas',
-            officerId: c.user?.employeeId || s.user?.employeeId || '-',
-            floorName: c.floorNameSnapshot,
-            floorSort,
-            roomOrder: c.room?.patrolOrder ?? c.roomOrderSnapshot ?? 999,
-            roomCode: c.roomCodeSnapshot,
-            roomName: c.roomNameSnapshot,
-            acLabel,
-            lightLabel,
-            musicLabel,
-            isFinding,
-            conditionLabel: isFinding ? '! Ada Temuan' : '✓ Normal / Aman',
-            remarks: c.remarks && c.remarks.trim() ? c.remarks.trim() : '—',
-            timeWita: formatWitaTime(c.checkedAt, true),
-          });
-        }
-      }
-    }
-
-    flatChecks.sort((a, b) => {
-      if (a.dateWita !== b.dateWita) return a.dateWita.localeCompare(b.dateWita);
-      if (a.slotNum !== b.slotNum) return a.slotNum - b.slotNum;
-      if (a.floorSort !== b.floorSort) return a.floorSort - b.floorSort;
-      if (a.roomOrder !== b.roomOrder) return a.roomOrder - b.roomOrder;
-      return a.roomCode.localeCompare(b.roomCode, undefined, { numeric: true });
-    });
-
     // ========================================================================
-    // BUILD WORKBOOK & SHEETS IN PRIORITY ORDER
+    // SHEET BUILDER 1: MATRIKS KONTROL 8 SESI PATROLI (CETAK BUKU STYLE)
     // ========================================================================
-    const wb = new ExcelJS.Workbook();
-    wb.creator = 'Security Patrol System - RS Mata JEC ORBITA';
-    wb.created = new Date();
-
-    const buildSummarySheet = () => {
-      const ws = wb.addWorksheet('Ringkasan & Sesi');
-      ws.columns = [
-        { width: 6 },  // A: No
-        { width: 13 }, // B: Tanggal
-        { width: 22 }, // C: Slot Patroli
-        { width: 13 }, // D: Shift
-        { width: 20 }, // E: Jam Mulai-Selesai
-        { width: 22 }, // F: Petugas
-        { width: 13 }, // G: NIK
-        { width: 13 }, // H: Lantai Selesai
-        { width: 12 }, // I: QR Valid
-        { width: 14 }, // J: Ruangan Cek
-        { width: 13 }, // K: Kepatuhan
-        { width: 15 }, // L: Status
-        { width: 28 }, // M: Keterangan
-      ];
-
-      let rIdx = applyCorporateBanner(
-        ws,
-        13,
-        'LAPORAN REKAPITULASI PATROLI & PEMERIKSAAN FASILITAS KEAMANAN',
-        `Periode: ${periodLabel}  •  Filter: ${shiftDisplayLabel}  •  Dicetak: ${printedAtStr}`,
-        'landscape'
-      );
-
-      // KPI Summary Block
-      styleSectionTitleRow(ws, rIdx++, 13, 'I. RINGKASAN INDIKATOR KINERJA PATROLI (KPI)');
-
-      const totalSessions = sessions.length;
-      const completedSessions = sessions.filter(s => s.status === 'completed').length;
-      const partialSessions = sessions.filter(s => s.status === 'incomplete').length;
-      const completionRate = totalSessions > 0 ? Math.round((completedSessions / totalSessions) * 100) : 0;
-      const totalChecksCount = flatChecks.length;
-      const totalFindingChecks = flatChecks.filter(c => c.isFinding).length;
-      const resolvedFindings = findings.filter(f => f.status === 'resolved').length;
-
-      const kpiRows: [string, string | number, string, string | number, ('success' | 'warn' | 'danger' | 'neutral')?][] = [
-        ['Total Sesi Patroli Tercatat', `${totalSessions} Sesi`, 'Total Titik Ruangan Diperiksa', `${totalChecksCount} Pemeriksaan`, 'neutral'],
-        ['Sesi Selesai Penuh (100%)', `${completedSessions} Sesi`, 'Kondisi Ruangan Normal / Aman', `${totalChecksCount - totalFindingChecks} Titik`, 'success'],
-        ['Sesi Selesai Sebagian / Berjalan', `${partialSessions} Sebagian • ${totalSessions - completedSessions - partialSessions} Berjalan`, 'Titik dengan Catatan Temuan', `${totalFindingChecks} Titik`, totalFindingChecks > 0 ? 'warn' : 'neutral'],
-        ['Persentase Ketuntasan Sesi', `${completionRate}%`, 'Tiket Temuan & Penyelesaian', `${findings.length} Masuk • ${resolvedFindings} Selesai`, completionRate >= 85 ? 'success' : 'warn'],
-      ];
-
-      kpiRows.forEach(kpi => {
-        const rowNum = rIdx++;
-        ws.mergeCells(`A${rowNum}:D${rowNum}`);
-        ws.mergeCells(`E${rowNum}:F${rowNum}`);
-        ws.mergeCells(`G${rowNum}:J${rowNum}`);
-        ws.mergeCells(`K${rowNum}:M${rowNum}`);
-
-        const l1 = ws.getCell(`A${rowNum}`);
-        const v1 = ws.getCell(`E${rowNum}`);
-        const l2 = ws.getCell(`G${rowNum}`);
-        const v2 = ws.getCell(`K${rowNum}`);
-
-        l1.value = kpi[0];
-        v1.value = kpi[1];
-        l2.value = kpi[2];
-        v2.value = kpi[3];
-
-        [l1, l2].forEach(c => {
-          c.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.textMuted } };
-          c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.zebraOdd } };
-          c.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-        });
-        [v1, v2].forEach(c => {
-          c.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.navyPrimary } };
-          c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.white } };
-          c.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-        });
-
-        if (kpi[4] && kpi[4] !== 'neutral') {
-          applyBadgeCellStyle(v1, kpi[4]);
-          v1.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-        }
-
-        for (let col = 1; col <= 13; col++) {
-          ws.getRow(rowNum).getCell(col).border = THIN_BORDER;
-        }
-        ws.getRow(rowNum).height = 21;
-      });
-
-      rIdx++;
-
-      // Session Table
-      styleSectionTitleRow(ws, rIdx++, 13, 'II. DAFTAR PELAKSANAAN SESI PATROLI OPERASIONAL');
-      const hdrRow = rIdx++;
-      styleTableHeaderRow(ws, hdrRow, [
-        'No',
-        'Tanggal (WITA)',
-        'Slot Patroli (3 Jam)',
-        'Shift RS',
-        'Mulai – Selesai (Durasi)',
-        'Nama Petugas',
-        'NIK',
-        'Lantai Selesai',
-        'QR Lantai',
-        'Ruangan Cek',
-        'Kepatuhan',
-        'Status Sesi',
-        'Keterangan',
-      ]);
-
-      ws.views = [{ state: 'frozen', ySplit: hdrRow }];
-      ws.autoFilter = {
-        from: { row: hdrRow, column: 1 },
-        to: { row: hdrRow + Math.max(1, sessions.length), column: 13 },
-      };
-
-      if (sessions.length === 0) {
-        const r = styleDataRow(ws, rIdx++, ['—', 'Tidak ada data sesi patroli pada periode & filter ini.', '', '', '', '', '', '', '', '', '', '', ''], false);
-        ws.mergeCells(`B${r.number}:M${r.number}`);
-      } else {
-        sessions.forEach((s, idx) => {
-          const slotNum = resolveEffectivePatrolNumber(s, schedulesForSlots);
-          const slotObj = schedulesForSlots.find(sc => sc.patrolNumber === slotNum) || STANDARD_SLOTS[slotNum - 1];
-          const dateWita = s.startedAt
-            ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(s.startedAt)
-            : s.patrolDate.toISOString().split('T')[0];
-
-          const uniqRooms = new Set<string>();
-          let findInSess = 0;
-          s.sessionFloors.forEach(sf => {
-            sf.patrolChecks.forEach(c => {
-              const k = c.roomId || c.roomCodeSnapshot || c.id;
-              if (!uniqRooms.has(k)) {
-                uniqRooms.add(k);
-                if (c.condition === 'finding') findInSess++;
-              }
-            });
-          });
-
-          const checkedRooms = uniqRooms.size;
-          const doneFloors = s.sessionFloors.filter(sf => sf.status === 'completed').length;
-          const qrFloors = s.sessionFloors.filter(sf => sf.qrValidated).length;
-          let rate = totalActiveRooms > 0 ? Math.min(100, Math.round((checkedRooms / totalActiveRooms) * 100)) : 100;
-          if (s.status === 'completed' && checkedRooms >= totalActiveRooms) rate = 100;
-
-          const startStr = formatWitaTime(s.startedAt);
-          const endStr = s.completedAt ? formatWitaTime(s.completedAt) : (s.status === 'in_progress' ? '...' : '—');
-          const durStr = formatDurationMinutes(s.startedAt, s.completedAt);
-          const timeCol = s.startedAt ? `${startStr} – ${endStr}${durStr !== '—' ? ` (${durStr})` : ''}` : '—';
-
-          const statusLabel =
-            s.status === 'completed'
-              ? '✓ SELESAI'
-              : s.status === 'in_progress'
-                ? '⏳ BERJALAN'
-                : 'SEBAGIAN';
-
-          const noteBase = cleanSessionNotes(s.notes, s.status);
-          const noteFinal = findInSess > 0 ? `${findInSess} Temuan • ${noteBase}` : noteBase;
-
-          const r = styleDataRow(
-            ws,
-            rIdx++,
-            [
-              idx + 1,
-              dateWita,
-              `Patroli #${slotNum} (${slotObj.startTime}–${slotObj.endTime})`,
-              resolveHospitalShiftLabel(s.startedAt, s.shift?.name),
-              timeCol,
-              s.user?.name || 'Petugas',
-              s.user?.employeeId || '-',
-              `${doneFloors}/${totalActiveFloors}`,
-              `${qrFloors}/${totalActiveFloors}`,
-              `${checkedRooms}/${totalActiveRooms}`,
-              `${rate}%`,
-              statusLabel,
-              noteFinal,
-            ],
-            idx % 2 === 1,
-            ['center', 'center', 'left', 'center', 'center', 'left', 'center', 'center', 'center', 'center', 'center', 'center', 'left']
-          );
-
-          applyBadgeCellStyle(
-            r.getCell(12),
-            s.status === 'completed' ? 'success' : s.status === 'in_progress' ? 'warn' : 'danger'
-          );
-          applyBadgeCellStyle(
-            r.getCell(11),
-            rate >= 100 ? 'success' : rate >= 75 ? 'warn' : 'danger'
-          );
-        });
-      }
-    };
-
     const buildMatrixSheet = () => {
       const ws = wb.addWorksheet('Matriks 8 Patroli');
 
       if (type === 'daily') {
-        // Daily Mode: 134 Rooms (grouped physically SB -> L11) x 8 Patrol Slots
         ws.columns = [
-          { width: 6 },  // A: No
-          { width: 16 }, // B: Lantai
-          { width: 10 }, // C: Kode
-          { width: 28 }, // D: Nama Ruangan
-          { width: 15 }, // E: #1
-          { width: 15 }, // F: #2
-          { width: 15 }, // G: #3
-          { width: 15 }, // H: #4
-          { width: 15 }, // I: #5
-          { width: 15 }, // J: #6
-          { width: 15 }, // K: #7
-          { width: 15 }, // L: #8
-          { width: 13 }, // M: Total Cek
+          { width: 17 }, // A: LOKASI LANTAI (Merged per floor!)
+          { width: 30 }, // B: NAMA RUANGAN
+          { width: 12 }, // C: P1
+          { width: 12 }, // D: P2
+          { width: 12 }, // E: P3
+          { width: 12 }, // F: P4
+          { width: 12 }, // G: P5
+          { width: 12 }, // H: P6
+          { width: 12 }, // I: P7
+          { width: 12 }, // J: P8
+          { width: 11 }, // K: TOTAL CEK
         ];
 
-        let mRow = applyCorporateBanner(
-          ws,
-          13,
-          `MATRIKS KONTROL 8 SESI PATROLI HARIAN (${totalActiveRooms} RUANGAN AKTIF)`,
-          `Tanggal: ${dateParam}  •  Aturan Slot: Patroli #1 s/d #8 per 3 Jam mulai 00:00 WITA  •  Dicetak: ${printedAtStr}`,
-          'landscape'
-        );
-
-        // Map sessions to slots 1..8 (handling adjacent empty spillover if 2 sessions fell in same 3h window)
         const slotSessionMap = new Map<number, typeof sessions[0]>();
         sessions.forEach(s => {
           const primarySlot = resolveEffectivePatrolNumber(s, schedulesForSlots);
@@ -1158,196 +1063,217 @@ export async function GET(request: NextRequest) {
           }
         });
 
-        const matrixCheckMap = new Map<string, { condition: string }>();
+        const matrixCheckMap = new Map<string, { condition: string; timeStr: string }>();
         for (const [slotNum, sess] of slotSessionMap.entries()) {
           for (const sf of sess.sessionFloors) {
             for (const c of sf.patrolChecks) {
-              matrixCheckMap.set(`${c.roomId}_p${slotNum}`, { condition: c.condition });
+              const tStr = formatWitaTime(c.checkedAt);
+              matrixCheckMap.set(`${c.roomId}_p${slotNum}`, { condition: c.condition, timeStr: tStr });
               if (c.roomCodeSnapshot) {
-                matrixCheckMap.set(`${c.roomCodeSnapshot.toUpperCase()}_p${slotNum}`, { condition: c.condition });
+                matrixCheckMap.set(`${c.roomCodeSnapshot.toUpperCase()}_p${slotNum}`, { condition: c.condition, timeStr: tStr });
               }
             }
           }
         }
 
-        const headers = [
-          'No',
-          'Lantai',
-          'Kode',
-          'Nama Ruangan',
-          ...STANDARD_SLOTS.map(sl => {
-            const s = slotSessionMap.get(sl.patrolNumber);
-            const actualStart = s?.startedAt ? formatWitaTime(s.startedAt) : `${sl.startTime}–${sl.endTime}`;
-            return `Patroli #${sl.patrolNumber}\n(${actualStart})`;
-          }),
-          'Total Cek',
-        ];
-
-        const hdrRow = mRow++;
-        styleTableHeaderRow(ws, hdrRow, headers, 32);
-        ws.views = [{ state: 'frozen', ySplit: hdrRow, xSplit: 4 }];
-
-        let roomNo = 1;
-        for (const fl of allFloorsWithRooms) {
-          // Floor Group Subheader Row
-          const grpRowNum = mRow++;
-          ws.mergeCells(`A${grpRowNum}:M${grpRowNum}`);
-          const grpCell = ws.getCell(`A${grpRowNum}`);
-          grpCell.value = `▸ ${fl.name.toUpperCase()} (${fl.code}) — ${fl.rooms.length} Ruangan Aktif`;
-          grpCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.floorGroupText } };
-          grpCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.floorGroupBg } };
-          grpCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-          for (let c = 1; c <= 13; c++) ws.getRow(grpRowNum).getCell(c).border = THIN_BORDER;
-          ws.getRow(grpRowNum).height = 20;
-
-          for (const rm of fl.rooms) {
-            const vals: any[] = [roomNo, fl.name, rm.code, rm.name];
-            let doneInDay = 0;
-            const slotStatuses: ('ok' | 'finding' | 'none')[] = [];
-
-            for (let p = 1; p <= 8; p++) {
-              const chk = matrixCheckMap.get(`${rm.id}_p${p}`) || matrixCheckMap.get(`${rm.code.toUpperCase()}_p${p}`);
-              if (chk) {
-                doneInDay++;
-                if (chk.condition === 'finding') {
-                  vals.push('! Temuan');
-                  slotStatuses.push('finding');
-                } else {
-                  vals.push('✓');
-                  slotStatuses.push('ok');
-                }
-              } else {
-                vals.push('—');
-                slotStatuses.push('none');
-              }
-            }
-            vals.push(`${doneInDay}/8`);
-
-            const r = styleDataRow(
-              ws,
-              mRow++,
-              vals,
-              roomNo % 2 === 0,
-              ['center', 'left', 'center', 'left', 'center', 'center', 'center', 'center', 'center', 'center', 'center', 'center', 'center']
-            );
-
-            slotStatuses.forEach((st, i) => {
-              const cell = r.getCell(5 + i);
-              if (st === 'ok') applyBadgeCellStyle(cell, 'success');
-              else if (st === 'finding') applyBadgeCellStyle(cell, 'warn');
-              else cell.font = { name: 'Calibri', size: 9, color: { argb: COLORS.textMuted } };
-            });
-
-            r.getCell(13).font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.navyPrimary } };
-            roomNo++;
-          }
-        }
-
-        // Summary Footer Rows at bottom of Matrix
-        mRow++;
-        const footerDefs: { title: string; build: (p: number) => { text: string; tone?: 'success' | 'warn' | 'danger' | 'neutral' } }[] = [
-          {
-            title: 'TOTAL RUANGAN DIPERIKSA',
-            build: (p) => {
-              const s = slotSessionMap.get(p);
-              if (!s) return { text: '0 Ruangan', tone: 'neutral' };
-              const uniq = new Set(s.sessionFloors.flatMap(sf => sf.patrolChecks.map(c => c.roomId || c.roomCodeSnapshot)));
-              return { text: `${uniq.size}/${totalActiveRooms}`, tone: uniq.size >= totalActiveRooms ? 'success' : 'warn' };
-            },
-          },
-          {
-            title: 'VERIFIKASI QR LANTAI',
-            build: (p) => {
-              const s = slotSessionMap.get(p);
-              if (!s) return { text: '—', tone: 'neutral' };
-              const qrs = s.sessionFloors.filter(sf => sf.qrValidated).length;
-              return { text: `${qrs}/${totalActiveFloors} QR`, tone: qrs >= totalActiveFloors ? 'success' : 'warn' };
-            },
-          },
-          {
-            title: 'STATUS SESI PATROLI',
-            build: (p) => {
-              const s = slotSessionMap.get(p);
-              if (!s) return { text: '✗ BELUM / TIDAK JALAN', tone: 'danger' };
-              if (s.status === 'completed') return { text: '✓ SELESAI', tone: 'success' };
-              return { text: '⏳ SEBAGIAN / BERJALAN', tone: 'warn' };
-            },
-          },
-          {
-            title: 'JAM REALISASI (WITA)',
-            build: (p) => {
-              const s = slotSessionMap.get(p);
-              if (!s?.startedAt) return { text: '—', tone: 'neutral' };
-              const st = formatWitaTime(s.startedAt);
-              const en = s.completedAt ? formatWitaTime(s.completedAt) : '...';
-              return { text: `${st} – ${en}` };
-            },
-          },
-          {
-            title: 'PETUGAS SECURITY',
-            build: (p) => {
-              const s = slotSessionMap.get(p);
-              return { text: s?.user?.name || '—' };
-            },
-          },
-        ];
-
-        footerDefs.forEach(fd => {
-          const rNum = mRow++;
-          ws.mergeCells(`A${rNum}:D${rNum}`);
-          const titleCell = ws.getCell(`A${rNum}`);
-          titleCell.value = fd.title;
-          titleCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.navyPrimary } };
-          titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.infoBg } };
-          titleCell.alignment = { vertical: 'middle', horizontal: 'right' };
-
-          for (let p = 1; p <= 8; p++) {
-            const cell = ws.getRow(rNum).getCell(4 + p);
-            const res = fd.build(p);
-            cell.value = res.text;
-            cell.font = { name: 'Calibri', size: 9, bold: true, color: { argb: COLORS.textPrimary } };
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.zebraOdd } };
-            cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-            if (res.tone) applyBadgeCellStyle(cell, res.tone);
-          }
-
-          ws.getRow(rNum).getCell(13).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.infoBg } };
-          for (let c = 1; c <= 13; c++) ws.getRow(rNum).getCell(c).border = THIN_BORDER;
-          ws.getRow(rNum).height = 22;
-        });
-      } else {
-        // Weekly / Monthly Mode: Accurate Date x 8 Patrol Slots Matrix!
-        ws.columns = [
-          { width: 14 }, // A: Tanggal
-          { width: 10 }, // B: Hari
-          { width: 19 }, // C: #1
-          { width: 19 }, // D: #2
-          { width: 19 }, // E: #3
-          { width: 19 }, // F: #4
-          { width: 19 }, // G: #5
-          { width: 19 }, // H: #6
-          { width: 19 }, // I: #7
-          { width: 19 }, // J: #8
-          { width: 14 }, // K: Sesi Jalan
-        ];
-
-        let mRow = applyCorporateBanner(
+        let mRow = renderCetakBukuHeader(
           ws,
+          logoImageId,
           11,
-          'MATRIKS PELAKSANAAN 8 SLOT PATROLI PER TANGGAL',
-          `Periode: ${periodLabel}  •  Slot 3 Jam mulai 00:00 WITA  •  Dicetak: ${printedAtStr}`,
+          'MATRIKS KONTROL 8 SESI PATROLI HARIAN',
+          [
+            ['Hari / Tanggal :', periodLabel],
+            ['Filter Shift :', shiftDisplayLabel],
+          ],
+          [
+            ['Cakupan Standar :', `${totalActiveFloors} Lantai • ${totalActiveRooms} Ruangan Aktif`],
+            ['Sesi Terlaksana :', `${slotSessionMap.size} dari 8 Slot Patroli`],
+          ],
           'landscape'
         );
 
-        const headers = [
-          'Tanggal',
-          'Hari',
-          ...STANDARD_SLOTS.map(sl => `Patroli #${sl.patrolNumber}\n(${sl.startTime}–${sl.endTime})`),
-          'Total Sesi',
+        // 2-Row Formal Header: Shift Malam / Shift Pagi grouping + Patroli #1..#8
+        const hTop = mRow++;
+        const hSub = mRow++;
+        ws.getRow(hTop).height = 20;
+        ws.getRow(hSub).height = 26;
+
+        ws.mergeCells(`A${hTop}:A${hSub}`);
+        ws.mergeCells(`B${hTop}:B${hSub}`);
+        ws.mergeCells(`C${hTop}:E${hTop}`); // P1-P3 (00:00-09:00)
+        ws.mergeCells(`F${hTop}:H${hTop}`); // P4-P6 (09:00-18:00)
+        ws.mergeCells(`I${hTop}:J${hTop}`); // P7-P8 (18:00-00:00)
+        ws.mergeCells(`K${hTop}:K${hSub}`);
+
+        styleFormalHeaderCell(ws.getCell(`A${hTop}`), 'LOKASI LANTAI');
+        styleFormalHeaderCell(ws.getCell(`B${hTop}`), 'NAMA RUANGAN');
+        styleFormalHeaderCell(ws.getCell(`C${hTop}`), 'DINI HARI & PAGI AWAL (00:00 – 09:00)');
+        styleFormalHeaderCell(ws.getCell(`F${hTop}`), 'SHIFT PAGI (09:00 – 18:00)');
+        styleFormalHeaderCell(ws.getCell(`I${hTop}`), 'SHIFT MALAM (18:00 – 00:00)');
+        styleFormalHeaderCell(ws.getCell(`K${hTop}`), 'TOTAL');
+
+        STANDARD_SLOTS.forEach((sl, idx) => {
+          const s = slotSessionMap.get(sl.patrolNumber);
+          const actual = s?.startedAt ? formatWitaTime(s.startedAt) : `${sl.startTime}-${sl.endTime}`;
+          styleFormalHeaderCell(ws.getRow(hSub).getCell(3 + idx), `PATROLI #${sl.patrolNumber}\n(${actual})`);
+        });
+
+        for (let r = hTop; r <= hSub; r++) {
+          for (let c = 1; c <= 11; c++) {
+            ws.getRow(r).getCell(c).border = BLACK_THIN_BORDER;
+            ws.getRow(r).getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.headerGray } };
+          }
+        }
+
+        ws.views = [{ state: 'frozen', ySplit: hSub, xSplit: 2, showGridLines: false }];
+        ws.pageSetup.printTitlesRow = `${hTop}:${hSub}`;
+
+        for (const fl of allFloorsWithRooms) {
+          if (!fl.rooms || fl.rooms.length === 0) continue;
+          const floorStart = mRow;
+
+          fl.rooms.forEach((rm: any, idx: number) => {
+            const rNum = mRow++;
+            const row = ws.getRow(rNum);
+            row.height = 18.5;
+
+            row.getCell(1).value = idx === 0 ? fl.name : '';
+            row.getCell(2).value = rm.name;
+
+            let doneCnt = 0;
+            for (let p = 1; p <= 8; p++) {
+              const cell = row.getCell(2 + p);
+              const chk = matrixCheckMap.get(`${rm.id}_p${p}`) || matrixCheckMap.get(`${rm.code.toUpperCase()}_p${p}`);
+              if (chk) {
+                doneCnt++;
+                if (chk.condition === 'finding') {
+                  cell.value = '! Temuan';
+                  applyToneFill(cell, 'warn');
+                } else {
+                  cell.value = chk.timeStr ? `✓ ${chk.timeStr}` : '✓';
+                  applyToneFill(cell, 'success');
+                }
+              } else {
+                cell.value = '';
+                cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.white } };
+                cell.font = { name: 'Arial', size: 9, color: { argb: PALETTE.textMuted } };
+              }
+              cell.alignment = { vertical: 'middle', horizontal: 'center' };
+              cell.border = BLACK_THIN_BORDER;
+            }
+
+            row.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.floorCellGray } };
+            row.getCell(1).font = { name: 'Arial', size: 9.5, bold: true, color: { argb: PALETTE.black } };
+            row.getCell(1).alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+            row.getCell(1).border = BLACK_THIN_BORDER;
+
+            row.getCell(2).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.white } };
+            row.getCell(2).font = { name: 'Arial', size: 9.5, color: { argb: PALETTE.black } };
+            row.getCell(2).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+            row.getCell(2).border = BLACK_THIN_BORDER;
+
+            row.getCell(11).value = `${doneCnt}/8`;
+            row.getCell(11).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.subHeaderGray } };
+            row.getCell(11).font = { name: 'Arial', size: 9.5, bold: true, color: { argb: PALETTE.black } };
+            row.getCell(11).alignment = { vertical: 'middle', horizontal: 'center' };
+            row.getCell(11).border = BLACK_THIN_BORDER;
+          });
+
+          const floorEnd = mRow - 1;
+          if (floorEnd > floorStart) {
+            ws.mergeCells(`A${floorStart}:A${floorEnd}`);
+          }
+        }
+
+        // Clean Summary Rows at Bottom of Matrix
+        const summaryRowsSpec: { label: string; getVal: (p: number) => string }[] = [
+          {
+            label: 'JUMLAH RUANGAN DICEK',
+            getVal: (p) => {
+              const s = slotSessionMap.get(p);
+              if (!s) return '—';
+              const u = new Set(s.sessionFloors.flatMap(sf => sf.patrolChecks.map(c => c.roomId || c.roomCodeSnapshot))).size;
+              return `${u}/${totalActiveRooms}`;
+            },
+          },
+          {
+            label: 'JAM MULAI – SELESAI',
+            getVal: (p) => {
+              const s = slotSessionMap.get(p);
+              if (!s?.startedAt) return '—';
+              return `${formatWitaTime(s.startedAt)}-${s.completedAt ? formatWitaTime(s.completedAt) : '...'}`;
+            },
+          },
+          {
+            label: 'PETUGAS PATROLI',
+            getVal: (p) => slotSessionMap.get(p)?.user?.name || '—',
+          },
         ];
-        const hdrRow = mRow++;
-        styleTableHeaderRow(ws, hdrRow, headers, 30);
-        ws.views = [{ state: 'frozen', ySplit: hdrRow, xSplit: 2 }];
+
+        summaryRowsSpec.forEach(spec => {
+          const rNum = mRow++;
+          ws.mergeCells(`A${rNum}:B${rNum}`);
+          const lbl = ws.getCell(`A${rNum}`);
+          lbl.value = spec.label;
+          lbl.font = { name: 'Arial', size: 9, bold: true, color: { argb: PALETTE.black } };
+          lbl.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.headerGray } };
+          lbl.alignment = { vertical: 'middle', horizontal: 'right' };
+
+          for (let p = 1; p <= 8; p++) {
+            const c = ws.getRow(rNum).getCell(2 + p);
+            c.value = spec.getVal(p);
+            c.font = { name: 'Arial', size: 8.5, bold: true, color: { argb: PALETTE.black } };
+            c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.subHeaderGray } };
+            c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+          }
+          ws.getRow(rNum).getCell(11).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.headerGray } };
+          for (let c = 1; c <= 11; c++) ws.getRow(rNum).getCell(c).border = BLACK_THIN_BORDER;
+          ws.getRow(rNum).height = 21;
+        });
+
+        renderCetakBukuSignatures(ws, mRow, 11, 'Diverifikasi Oleh,', 'PJ. SECURITY / DANRU', 'Mengetahui,', 'KA. INSTALASI K3RS / SARPRAS');
+      } else {
+        // Weekly / Monthly Matrix: Date x 8 Patrol Slots
+        ws.columns = [
+          { width: 13 }, // A: TANGGAL
+          { width: 10 }, // B: HARI
+          { width: 17 }, // C..J: P1..P8
+          { width: 17 },
+          { width: 17 },
+          { width: 17 },
+          { width: 17 },
+          { width: 17 },
+          { width: 17 },
+          { width: 17 },
+          { width: 12 }, // K: TOTAL SESI
+        ];
+
+        let mRow = renderCetakBukuHeader(
+          ws,
+          logoImageId,
+          11,
+          'MATRIKS PELAKSANAAN 8 SESI PATROLI PER TANGGAL',
+          [
+            ['Periode Laporan :', periodLabel],
+            ['Filter Shift :', shiftDisplayLabel],
+          ],
+          [
+            ['Target Harian :', '8 Sesi Patroli / Hari (Per 3 Jam mulai 00:00 WITA)'],
+            ['Dicetak Pada :', printedAtStr],
+          ],
+          'landscape'
+        );
+
+        const hdr = mRow++;
+        ws.getRow(hdr).height = 28;
+        [
+          'TANGGAL',
+          'HARI',
+          ...STANDARD_SLOTS.map(sl => `PATROLI #${sl.patrolNumber}\n(${sl.startTime}-${sl.endTime})`),
+          'TOTAL SESI',
+        ].forEach((h, i) => styleFormalHeaderCell(ws.getRow(hdr).getCell(i + 1), h));
+        ws.views = [{ state: 'frozen', ySplit: hdr, xSplit: 2, showGridLines: false }];
+        ws.pageSetup.printTitlesRow = `${hdr}:${hdr}`;
 
         const daySessMap = new Map<string, typeof sessions[0]>();
         sessions.forEach(s => {
@@ -1356,248 +1282,86 @@ export async function GET(request: NextRequest) {
             : s.patrolDate.toISOString().split('T')[0];
           const slot = resolveEffectivePatrolNumber(s, schedulesForSlots);
           const key = `${dStr}_${slot}`;
-          if (!daySessMap.has(key)) {
-            daySessMap.set(key, s);
-          } else if (slot < 8 && !daySessMap.has(`${dStr}_${slot + 1}`)) {
-            daySessMap.set(`${dStr}_${slot + 1}`, s);
-          }
+          if (!daySessMap.has(key)) daySessMap.set(key, s);
+          else if (slot < 8 && !daySessMap.has(`${dStr}_${slot + 1}`)) daySessMap.set(`${dStr}_${slot + 1}`, s);
         });
 
         const dayNames = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
         const cur = new Date(startDate);
-        let dIdx = 0;
         while (cur <= endDate) {
           const dStr = cur.toISOString().split('T')[0];
-          const dayName = dayNames[cur.getUTCDay()];
-          const vals: any[] = [dStr, dayName];
-          const tones: ('success' | 'warn' | 'danger' | 'neutral')[] = [];
-          let runCount = 0;
+          if (dStr > todayWitaStr && type === 'monthly') {
+            cur.setUTCDate(cur.getUTCDate() + 1);
+            continue;
+          }
+          const r = ws.getRow(mRow++);
+          r.height = 26;
+          r.getCell(1).value = dStr;
+          r.getCell(2).value = dayNames[cur.getUTCDay()];
+          [1, 2].forEach(c => {
+            r.getCell(c).font = { name: 'Arial', size: 9, bold: c === 1, color: { argb: PALETTE.black } };
+            r.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: c === 1 ? PALETTE.floorCellGray : PALETTE.white } };
+            r.getCell(c).alignment = { vertical: 'middle', horizontal: 'center' };
+            r.getCell(c).border = BLACK_THIN_BORDER;
+          });
 
+          let runCnt = 0;
           for (let p = 1; p <= 8; p++) {
+            const cell = r.getCell(2 + p);
             const sess = daySessMap.get(`${dStr}_${p}`);
             if (sess) {
-              runCount++;
+              runCnt++;
               const uniq = new Set(sess.sessionFloors.flatMap(sf => sf.patrolChecks.map(c => c.roomId || c.roomCodeSnapshot))).size;
-              const shortOfficer = (sess.user?.name || 'Petugas').split(' ').slice(0, 2).join(' ');
-              const st = formatWitaTime(sess.startedAt);
-              vals.push(`${sess.status === 'completed' ? '✓' : '⏳'} ${uniq}/${totalActiveRooms}\n${shortOfficer} (${st})`);
-              tones.push(sess.status === 'completed' ? 'success' : 'warn');
+              const shortName = (sess.user?.name || 'Petugas').split(' ').slice(0, 2).join(' ');
+              cell.value = `${sess.status === 'completed' ? '✓' : '⏳'} ${uniq}/${totalActiveRooms}\n${shortName}`;
+              applyToneFill(cell, sess.status === 'completed' ? 'success' : 'warn');
             } else {
-              vals.push('—');
-              tones.push('neutral');
+              cell.value = '—';
+              cell.font = { name: 'Arial', size: 9, color: { argb: PALETTE.textMuted } };
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.white } };
             }
-          }
-          vals.push(`${runCount}/8 Sesi`);
-
-          const r = styleDataRow(
-            ws,
-            mRow++,
-            vals,
-            dIdx % 2 === 1,
-            ['center', 'center', 'center', 'center', 'center', 'center', 'center', 'center', 'center', 'center', 'center']
-          );
-          r.height = 28;
-          tones.forEach((t, idx) => {
-            const cell = r.getCell(3 + idx);
             cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-            if (t !== 'neutral') applyBadgeCellStyle(cell, t);
-            else cell.font = { name: 'Calibri', size: 9, color: { argb: COLORS.textMuted } };
-          });
-          r.getCell(11).font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: COLORS.navyPrimary } };
+            cell.border = BLACK_THIN_BORDER;
+          }
+
+          r.getCell(11).value = `${runCnt}/8`;
+          r.getCell(11).font = { name: 'Arial', size: 9.5, bold: true, color: { argb: PALETTE.black } };
+          r.getCell(11).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.subHeaderGray } };
+          r.getCell(11).alignment = { vertical: 'middle', horizontal: 'center' };
+          r.getCell(11).border = BLACK_THIN_BORDER;
 
           cur.setUTCDate(cur.getUTCDate() + 1);
-          dIdx++;
         }
+
+        renderCetakBukuSignatures(ws, mRow, 11, 'Diverifikasi Oleh,', 'PJ. SECURITY / DANRU', 'Mengetahui,', 'KA. INSTALASI K3RS / SARPRAS');
       }
     };
 
-    const buildRoomChecksLogSheet = () => {
-      const ws = wb.addWorksheet('Rincian Cek Ruangan');
-      ws.columns = [
-        { width: 7 },  // A: No
-        { width: 13 }, // B: Tanggal
-        { width: 12 }, // C: Patroli
-        { width: 13 }, // D: Shift
-        { width: 16 }, // E: Lantai
-        { width: 11 }, // F: Kode
-        { width: 28 }, // G: Nama Ruangan
-        { width: 10 }, // H: AC
-        { width: 10 }, // I: Lampu
-        { width: 10 }, // J: Musik
-        { width: 18 }, // K: Kondisi
-        { width: 30 }, // L: Catatan
-        { width: 14 }, // M: Waktu WITA
-        { width: 20 }, // N: Petugas
-      ];
-
-      let cRow = applyCorporateBanner(
-        ws,
-        14,
-        'LOG DETAIL PEMERIKSAAN TITIK RUANGAN & UTILITAS',
-        `Periode: ${periodLabel}  •  Total Pemeriksaan: ${flatChecks.length} Titik  •  Dicetak: ${printedAtStr}`,
-        'landscape'
-      );
-
-      const hdrRow = cRow++;
-      styleTableHeaderRow(ws, hdrRow, [
-        'No',
-        'Tanggal',
-        'Sesi Patroli',
-        'Shift RS',
-        'Lantai',
-        'Kode',
-        'Nama Ruangan',
-        'AC',
-        'Lampu',
-        'Musik',
-        'Kondisi Ruangan',
-        'Catatan Pemeriksaan',
-        'Jam Cek (WITA)',
-        'Petugas Pemeriksa',
-      ]);
-      ws.views = [{ state: 'frozen', ySplit: hdrRow }];
-
-      const maxRowsToRender = 8000;
-      const sliceChecks = flatChecks.slice(0, maxRowsToRender);
-
-      ws.autoFilter = {
-        from: { row: hdrRow, column: 1 },
-        to: { row: hdrRow + Math.max(1, sliceChecks.length), column: 14 },
-      };
-
-      if (sliceChecks.length === 0) {
-        const r = styleDataRow(ws, cRow++, ['—', 'Belum ada log pemeriksaan ruangan pada periode ini.', '', '', '', '', '', '', '', '', '', '', '', ''], false);
-        ws.mergeCells(`B${r.number}:N${r.number}`);
-      } else {
-        sliceChecks.forEach((chk, idx) => {
-          const r = styleDataRow(
-            ws,
-            cRow++,
-            [
-              idx + 1,
-              chk.dateWita,
-              `Patroli #${chk.slotNum}`,
-              chk.shiftName,
-              chk.floorName,
-              chk.roomCode,
-              chk.roomName,
-              chk.acLabel,
-              chk.lightLabel,
-              chk.musicLabel,
-              chk.conditionLabel,
-              chk.remarks,
-              chk.timeWita,
-              chk.officer,
-            ],
-            idx % 2 === 1,
-            ['center', 'center', 'center', 'center', 'left', 'center', 'left', 'center', 'center', 'center', 'center', 'left', 'center', 'left']
-          );
-          applyBadgeCellStyle(r.getCell(11), chk.isFinding ? 'warn' : 'success');
-        });
-      }
-    };
-
-    const buildFindingsSheet = () => {
-      const ws = wb.addWorksheet('Temuan Kendala');
-      ws.columns = [
-        { width: 6 },  // A: No
-        { width: 16 }, // B: No Tiket
-        { width: 20 }, // C: Waktu Lapor
-        { width: 16 }, // D: Lantai
-        { width: 25 }, // E: Ruangan
-        { width: 15 }, // F: Kategori
-        { width: 42 }, // G: Deskripsi
-        { width: 18 }, // H: Status
-        { width: 20 }, // I: Petugas
-      ];
-
-      let fRow = applyCorporateBanner(
-        ws,
-        9,
-        'BUKU REGISTER TEMUAN KENDALA FASILITAS & KEAMANAN',
-        `Periode: ${periodLabel}  •  Total Temuan: ${findings.length} Laporan  •  Dicetak: ${printedAtStr}`,
-        'landscape'
-      );
-
-      const hdrRow = fRow++;
-      styleTableHeaderRow(ws, hdrRow, [
-        'No',
-        'No. Tiket',
-        'Waktu Lapor (WITA)',
-        'Lantai',
-        'Ruangan',
-        'Kategori',
-        'Deskripsi Kendala',
-        'Status Penanganan',
-        'Petugas Pelapor',
-      ]);
-      ws.views = [{ state: 'frozen', ySplit: hdrRow }];
-      ws.autoFilter = {
-        from: { row: hdrRow, column: 1 },
-        to: { row: hdrRow + Math.max(1, findings.length), column: 9 },
-      };
-
-      if (findings.length === 0) {
-        const r = styleDataRow(ws, fRow++, ['✓', 'NIHIL', 'Tidak ada laporan temuan kendala dalam rentang periode ini (Situasi Aman Terkendali).', '', '', '', '', '', ''], false, ['center', 'center', 'left']);
-        ws.mergeCells(`C${r.number}:I${r.number}`);
-        applyBadgeCellStyle(r.getCell(2), 'success');
-      } else {
-        findings.forEach((f, idx) => {
-          const dtStr = `${formatWitaDateIndo(f.createdAt)} ${formatWitaTime(f.createdAt)}`;
-          const statusLabel = f.status === 'resolved' ? 'SELESAI (RESOLVED)' : f.status === 'in_progress' ? 'SEDANG DIKERJAKAN' : 'BARU (OPEN)';
-          const r = styleDataRow(
-            ws,
-            fRow++,
-            [
-              idx + 1,
-              f.findingNumber,
-              dtStr,
-              f.floorNameSnapshot || 'Umum',
-              f.roomNameSnapshot || f.room?.name || 'Umum',
-              String(f.category || '').toUpperCase(),
-              f.description,
-              statusLabel,
-              f.user?.name || 'Petugas',
-            ],
-            idx % 2 === 1,
-            ['center', 'center', 'center', 'left', 'left', 'center', 'left', 'center', 'left']
-          );
-          applyBadgeCellStyle(r.getCell(8), f.status === 'resolved' ? 'success' : f.status === 'in_progress' ? 'warn' : 'danger');
-        });
-      }
-    };
-
+    // ========================================================================
+    // SHEET BUILDER 2: FORM KEPATUHAN BULANAN (2 SISI SEJAJAR: TGL 1-16 & 17-31)
+    // ========================================================================
     const buildComplianceMonthlySheet = () => {
       const ws = wb.addWorksheet('Form Kepatuhan Bulanan');
       const daysInTargetMonth = new Date(year, month, 0).getDate();
 
       ws.columns = [
-        { width: 7 },  // A: Tgl (1-16)
-        { width: 14 }, // B: Slot Jadwal
-        { width: 19 }, // C: Jam Realisasi
-        { width: 11 }, // D: %
-        { width: 12 }, // E: Cek
-        { width: 19 }, // F: Petugas
-        { width: 22 }, // G: Keterangan
-        { width: 3 },  // H: Gutter
-        { width: 7 },  // I: Tgl (17-31)
-        { width: 14 }, // J: Slot Jadwal
-        { width: 19 }, // K: Jam Realisasi
-        { width: 11 }, // L: %
-        { width: 12 }, // M: Cek
-        { width: 19 }, // N: Petugas
-        { width: 22 }, // O: Keterangan
+        { width: 6.5 }, // A: Tgl (1-16)
+        { width: 13 },  // B: Jadwal
+        { width: 17 },  // C: Realisasi
+        { width: 11 },  // D: % Kepatuhan
+        { width: 11 },  // E: Ruangan
+        { width: 20 },  // F: Petugas
+        { width: 20 },  // G: Keterangan
+        { width: 2.5 }, // H: Gutter
+        { width: 6.5 }, // I: Tgl (17-31)
+        { width: 13 },  // J: Jadwal
+        { width: 17 },  // K: Realisasi
+        { width: 11 },  // L: % Kepatuhan
+        { width: 11 },  // M: Ruangan
+        { width: 20 },  // N: Petugas
+        { width: 20 },  // O: Keterangan
       ];
 
-      let cRow = applyCorporateBanner(
-        ws,
-        15,
-        `FORM KEPATUHAN PATROLI KEAMANAN BULAN ${targetMonthName.toUpperCase()} ${year}`,
-        `Periode: 01 s/d ${daysInTargetMonth} ${targetMonthName} ${year}  •  Target per Sesi: ${totalActiveRooms} Ruangan (8 Sesi / Hari mulai 00:00 WITA)  •  Dicetak: ${printedAtStr}`,
-        'landscape'
-      );
-
-      // Map sessions to (dateStr_slot) with smart adjacent spillover so 2 patrols in same 3h window never overwrite each other
       const complianceMap = new Map<string, typeof monthlySessions[0]>();
       monthlySessions.forEach(s => {
         const dStr = s.startedAt
@@ -1620,111 +1384,113 @@ export async function GET(request: NextRequest) {
         }
       });
 
+      const completedMonthCount = monthlySessions.filter(s => s.status === 'completed').length;
+
+      let cRow = renderCetakBukuHeader(
+        ws,
+        logoImageId,
+        15,
+        `FORM KEPATUHAN PATROLI KEAMANAN — ${targetMonthName.toUpperCase()} ${year}`,
+        [
+          ['Periode Bulan :', `01 s/d ${daysInTargetMonth} ${targetMonthName} ${year}`],
+          ['Standar Patroli :', `8 Sesi / Hari (Per 3 Jam mulai 00:00 WITA) • ${totalActiveRooms} Ruangan`],
+        ],
+        [
+          ['Total Sesi Tercatat :', `${monthlySessions.length} Sesi (${completedMonthCount} Selesai Penuh 100%)`],
+          ['Dicetak Pada :', printedAtStr],
+        ],
+        'landscape'
+      );
+
       const hdrRow = cRow++;
-      const hdr = ws.getRow(hdrRow);
-      hdr.height = 26;
-      const sideHeaders = ['Tgl', 'Slot Jadwal', 'Jam Realisasi (WITA)', 'Kepatuhan', 'Ruangan', 'Petugas Security', 'Keterangan'];
-
-      sideHeaders.forEach((h, i) => {
-        // Left block (cols 1..7)
-        const cl = hdr.getCell(1 + i);
-        cl.value = h;
-        cl.font = { name: 'Calibri', size: 9, bold: true, color: { argb: COLORS.white } };
-        cl.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.navyPrimary } };
-        cl.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-        cl.border = HEADER_BORDER;
-
-        // Right block (cols 9..15)
-        const cr = hdr.getCell(9 + i);
-        cr.value = h;
-        cr.font = { name: 'Calibri', size: 9, bold: true, color: { argb: COLORS.white } };
-        cr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.navyPrimary } };
-        cr.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-        cr.border = HEADER_BORDER;
+      ws.getRow(hdrRow).height = 24;
+      const sideCols = ['TGL', 'JAM JADWAL', 'JAM AKTUAL', '% CAPAI', 'RUANGAN', 'PETUGAS SECURITY', 'KETERANGAN'];
+      sideCols.forEach((h, i) => {
+        styleFormalHeaderCell(ws.getRow(hdrRow).getCell(1 + i), h);
+        styleFormalHeaderCell(ws.getRow(hdrRow).getCell(9 + i), h);
       });
-      hdr.getCell(8).value = '';
-      ws.views = [{ state: 'frozen', ySplit: hdrRow }];
+      ws.getRow(hdrRow).getCell(8).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.white } };
 
-      const renderSlotSide = (
-        row: ExcelJS.Row,
-        colOffset: number,
-        dayNum: number,
-        slotIdx: number,
-        isValidDay: boolean
-      ) => {
-        if (!isValidDay) {
+      ws.views = [{ state: 'frozen', ySplit: hdrRow, showGridLines: false }];
+      ws.pageSetup.printTitlesRow = `${hdrRow}:${hdrRow}`;
+
+      const fillComplianceSide = (row: ExcelJS.Row, colOffset: number, dayNum: number, slotIdx: number, validDay: boolean) => {
+        if (!validDay) {
           for (let i = 0; i < 7; i++) {
-            const c = row.getCell(colOffset + i);
-            c.value = '';
+            row.getCell(colOffset + i).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.white } };
           }
           return;
         }
 
         const sch = STANDARD_SLOTS[slotIdx];
         const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
-        const isFutureDay = dateStr > todayWitaStr;
+        const isFuture = dateStr > todayWitaStr;
         const sess = complianceMap.get(`${dateStr}_${sch.patrolNumber}`);
-        const bgArgb = dayNum % 2 === 0 ? COLORS.zebraOdd : COLORS.white;
 
-        const schedRange = `${sch.startTime} – ${sch.endTime}`;
-        let timeStr = '—';
-        let rateStr = isFutureDay ? '—' : '0%';
-        let roomsStr = isFutureDay ? '—' : `0/${totalActiveRooms}`;
-        let officerStr = '—';
-        let ketStr = isFutureDay ? 'Terjadwal' : 'Belum Berjalan';
-        let tone: 'success' | 'warn' | 'danger' | 'neutral' = 'neutral';
+        let actualStr = '';
+        let rateStr = isFuture ? '' : '0%';
+        let roomStr = isFuture ? '' : `0/${totalActiveRooms}`;
+        let officerStr = '';
+        let ketStr = isFuture ? '' : '—';
+        let tone: 'success' | 'warn' | 'danger' | null = null;
 
         if (sess) {
-          const allChecks = sess.sessionFloors.flatMap(sf => sf.patrolChecks);
-          const uniqCount = new Set(allChecks.map(c => c.roomId || c.id)).size;
-          let rate = totalActiveRooms > 0 ? Math.min(100, Math.round((uniqCount / totalActiveRooms) * 100)) : 100;
-          if (sess.status === 'completed' && uniqCount >= totalActiveRooms) rate = 100;
-          const findingsCnt = allChecks.filter(c => c.condition === 'finding').length;
+          const allChk = sess.sessionFloors.flatMap(sf => sf.patrolChecks);
+          const uniq = new Set(allChk.map(c => c.roomId || c.id)).size;
+          let rate = totalActiveRooms > 0 ? Math.min(100, Math.round((uniq / totalActiveRooms) * 100)) : 100;
+          if (sess.status === 'completed' && uniq >= totalActiveRooms) rate = 100;
+          const fCnt = allChk.filter(c => c.condition === 'finding').length;
 
           if (sess.startedAt) {
             const st = formatWitaTime(sess.startedAt);
-            if (sess.completedAt) {
-              const en = formatWitaTime(sess.completedAt);
-              const dur = Math.max(1, Math.round((sess.completedAt.getTime() - sess.startedAt.getTime()) / 60000));
-              timeStr = `${st}–${en} (${dur}m)`;
-            } else {
-              timeStr = `${st} (Berjalan)`;
-            }
+            const en = sess.completedAt ? formatWitaTime(sess.completedAt) : '...';
+            actualStr = `${st} - ${en}`;
           }
-
           rateStr = `${rate}%`;
-          roomsStr = `${uniqCount}/${totalActiveRooms}`;
+          roomStr = `${uniq}/${totalActiveRooms}`;
           officerStr = sess.user?.name || 'Petugas';
-          ketStr = findingsCnt > 0 ? `${findingsCnt} Temuan` : cleanSessionNotes(sess.notes, sess.status);
+          ketStr = fCnt > 0 ? `${fCnt} Temuan` : (sess.status === 'completed' ? 'Lengkap' : 'Sebagian');
           tone = rate >= 100 && sess.status === 'completed' ? 'success' : rate >= 50 ? 'warn' : 'danger';
         }
 
-        const vals = [slotIdx === 0 ? dayNum : '', schedRange, timeStr, rateStr, roomsStr, officerStr, ketStr];
-        const aligns: ('center' | 'left')[] = ['center', 'center', 'center', 'center', 'center', 'left', 'left'];
-        const isLastSlotOfDay = slotIdx === 7;
+        const vals = [
+          slotIdx === 0 ? dayNum : '',
+          `P${sch.patrolNumber} (${sch.startTime})`,
+          actualStr,
+          rateStr,
+          roomStr,
+          officerStr,
+          ketStr,
+        ];
 
         vals.forEach((v, idx) => {
           const cell = row.getCell(colOffset + idx);
           if (idx > 0 || slotIdx === 0) cell.value = v;
           cell.font = {
-            name: 'Calibri',
+            name: 'Arial',
             size: 8.5,
-            bold: idx === 0,
-            color: { argb: sess ? COLORS.textPrimary : COLORS.textMuted },
+            bold: idx === 0 || (idx === 5 && Boolean(sess)),
+            color: { argb: sess || idx <= 1 ? PALETTE.black : PALETTE.textMuted },
           };
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: idx === 0 ? COLORS.infoBg : bgArgb } };
-          cell.alignment = { vertical: 'middle', horizontal: aligns[idx], wrapText: idx >= 5 };
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: idx === 0 ? PALETTE.floorCellGray : PALETTE.white },
+          };
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: idx >= 5 ? 'left' : 'center',
+            wrapText: idx >= 5,
+          };
           cell.border = {
-            top: slotIdx === 0 ? { style: 'medium', color: { argb: COLORS.borderDark } } : { style: 'thin', color: { argb: COLORS.borderLight } },
-            bottom: isLastSlotOfDay ? { style: 'medium', color: { argb: COLORS.borderDark } } : { style: 'thin', color: { argb: COLORS.borderLight } },
-            left: idx === 0 ? { style: 'medium', color: { argb: COLORS.borderDark } } : { style: 'thin', color: { argb: COLORS.borderLight } },
-            right: idx === 6 ? { style: 'medium', color: { argb: COLORS.borderDark } } : { style: 'thin', color: { argb: COLORS.borderLight } },
+            top: slotIdx === 0 ? { style: 'medium', color: { argb: PALETTE.black } } : { style: 'thin', color: { argb: PALETTE.borderBlack } },
+            bottom: slotIdx === 7 ? { style: 'medium', color: { argb: PALETTE.black } } : { style: 'thin', color: { argb: PALETTE.borderBlack } },
+            left: idx === 0 ? { style: 'medium', color: { argb: PALETTE.black } } : { style: 'thin', color: { argb: PALETTE.borderBlack } },
+            right: idx === 6 ? { style: 'medium', color: { argb: PALETTE.black } } : { style: 'thin', color: { argb: PALETTE.borderBlack } },
           };
         });
 
-        if (sess && tone !== 'neutral') {
-          applyBadgeCellStyle(row.getCell(colOffset + 3), tone);
-        }
+        if (tone) applyToneFill(row.getCell(colOffset + 3), tone);
       };
 
       const firstDataRow = cRow;
@@ -1733,71 +1499,222 @@ export async function GET(request: NextRequest) {
         const rightDay = leftDay + 16;
         const slotIdx = i % 8;
 
-        const rowNum = cRow++;
-        const row = ws.getRow(rowNum);
-        row.height = 18;
-
-        renderSlotSide(row, 1, leftDay, slotIdx, leftDay <= 16);
-        row.getCell(8).value = '';
-        renderSlotSide(row, 9, rightDay, slotIdx, rightDay <= daysInTargetMonth);
+        const r = ws.getRow(cRow++);
+        r.height = 17.5;
+        fillComplianceSide(r, 1, leftDay, slotIdx, leftDay <= 16);
+        r.getCell(8).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: PALETTE.white } };
+        fillComplianceSide(r, 9, rightDay, slotIdx, rightDay <= daysInTargetMonth);
       }
 
-      // Merge vertical Date cells (8 rows per day) for crystal-clear day grouping!
       for (let dBlock = 0; dBlock < 16; dBlock++) {
         const startR = firstDataRow + dBlock * 8;
         const endR = startR + 7;
         ws.mergeCells(`A${startR}:A${endR}`);
-        const leftDateCell = ws.getCell(`A${startR}`);
-        leftDateCell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: COLORS.navyPrimary } };
-        leftDateCell.alignment = { vertical: 'middle', horizontal: 'center' };
+        ws.getCell(`A${startR}`).font = { name: 'Arial', size: 11, bold: true, color: { argb: PALETTE.black } };
+        ws.getCell(`A${startR}`).alignment = { vertical: 'middle', horizontal: 'center' };
 
-        const rightDay = dBlock + 17;
-        if (rightDay <= daysInTargetMonth) {
+        if (dBlock + 17 <= daysInTargetMonth) {
           ws.mergeCells(`I${startR}:I${endR}`);
-          const rightDateCell = ws.getCell(`I${startR}`);
-          rightDateCell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: COLORS.navyPrimary } };
-          rightDateCell.alignment = { vertical: 'middle', horizontal: 'center' };
+          ws.getCell(`I${startR}`).font = { name: 'Arial', size: 11, bold: true, color: { argb: PALETTE.black } };
+          ws.getCell(`I${startR}`).alignment = { vertical: 'middle', horizontal: 'center' };
         }
       }
+
+      renderCetakBukuSignatures(ws, cRow, 15, 'Diverifikasi Oleh,', 'PJ. SECURITY / DANRU', 'Mengetahui,', 'KA. INSTALASI K3RS / SARPRAS');
     };
 
-    const buildRankingSheet = () => {
-      const ws = wb.addWorksheet('Peringkat Security');
+    // ========================================================================
+    // SHEET BUILDER 3: REKAPITULASI SESI PATROLI
+    // ========================================================================
+    const buildSummarySheet = () => {
+      const ws = wb.addWorksheet('Rekap Sesi Patroli');
       ws.columns = [
-        { width: 16 }, // A: Peringkat
-        { width: 14 }, // B: NIK
-        { width: 26 }, // C: Nama Petugas
-        { width: 16 }, // D: Sesi Selesai
-        { width: 16 }, // E: Sesi Sebagian
-        { width: 18 }, // F: Total Ruangan Cek
-        { width: 16 }, // G: Kepatuhan (%)
-        { width: 16 }, // H: Laporan Temuan
-        { width: 15 }, // I: Skor Disiplin
-        { width: 28 }, // J: Penghargaan / Badge
+        { width: 6 },  // A: No
+        { width: 13 }, // B: Tanggal
+        { width: 21 }, // C: Slot Patroli
+        { width: 13 }, // D: Shift
+        { width: 19 }, // E: Jam Aktual
+        { width: 22 }, // F: Nama Petugas
+        { width: 13 }, // G: NIK
+        { width: 12 }, // H: Lantai
+        { width: 11 }, // I: QR Valid
+        { width: 13 }, // J: Ruangan Cek
+        { width: 12 }, // K: % Capai
+        { width: 15 }, // L: Status
+        { width: 28 }, // M: Keterangan
       ];
 
-      let rRow = applyCorporateBanner(
+      const completedCount = sessions.filter(s => s.status === 'completed').length;
+      const compPct = sessions.length > 0 ? Math.round((completedCount / sessions.length) * 100) : 0;
+
+      let rIdx = renderCetakBukuHeader(
         ws,
-        10,
-        `LAPORAN PERINGKAT & EVALUASI DISIPLIN PETUGAS SECURITY — ${targetMonthName.toUpperCase()} ${year}`,
-        `Periode Evaluasi: ${targetMonthName} ${year}  •  Total Personel Aktif: ${securityUsersForRanking.length} Petugas  •  Dicetak: ${printedAtStr}`,
+        logoImageId,
+        13,
+        'LAPORAN REKAPITULASI PELAKSANAAN PATROLI SECURITY',
+        [
+          ['Periode Laporan :', periodLabel],
+          ['Filter Shift :', shiftDisplayLabel],
+        ],
+        [
+          ['Ringkasan Sesi :', `${sessions.length} Sesi (${completedCount} Selesai Penuh • ${compPct}%)`],
+          ['Temuan Kendala :', `${findings.length} Laporan Masuk (${findings.filter(f => f.status === 'resolved').length} Selesai)`],
+        ],
         'landscape'
       );
 
-      const hdrRow = rRow++;
-      styleTableHeaderRow(ws, hdrRow, [
-        'Peringkat',
+      const hdr = rIdx++;
+      ws.getRow(hdr).height = 25;
+      [
+        'NO',
+        'TANGGAL',
+        'SESI PATROLI (3 JAM)',
+        'SHIFT',
+        'MULAI – SELESAI',
+        'NAMA PETUGAS',
         'NIK',
-        'Nama Petugas Security',
-        'Sesi Selesai',
-        'Sesi Sebagian',
-        'Total Ruangan Cek',
-        'Ketuntasan (%)',
-        'Temuan Dilaporkan',
-        'Skor Disiplin',
-        'Penghargaan / Badge',
-      ]);
-      ws.views = [{ state: 'frozen', ySplit: hdrRow }];
+        'LANTAI',
+        'SCAN QR',
+        'RUANGAN',
+        'CAPAIAN',
+        'STATUS SESI',
+        'KETERANGAN',
+      ].forEach((h, i) => styleFormalHeaderCell(ws.getRow(hdr).getCell(i + 1), h));
+
+      ws.views = [{ state: 'frozen', ySplit: hdr, showGridLines: false }];
+      ws.pageSetup.printTitlesRow = `${hdr}:${hdr}`;
+
+      if (sessions.length === 0) {
+        const r = ws.getRow(rIdx++);
+        r.height = 22;
+        ws.mergeCells(`B${r.number}:M${r.number}`);
+        r.getCell(1).value = '—';
+        r.getCell(2).value = 'Belum ada data sesi patroli pada rentang tanggal & shift ini.';
+        for (let c = 1; c <= 13; c++) {
+          r.getCell(c).border = BLACK_THIN_BORDER;
+          r.getCell(c).font = { name: 'Arial', size: 9.5, color: { argb: PALETTE.textMuted } };
+        }
+      } else {
+        sessions.forEach((s, idx) => {
+          const slotNum = resolveEffectivePatrolNumber(s, schedulesForSlots);
+          const slotObj = schedulesForSlots.find(sc => sc.patrolNumber === slotNum) || STANDARD_SLOTS[slotNum - 1];
+          const dateWita = s.startedAt
+            ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(s.startedAt)
+            : s.patrolDate.toISOString().split('T')[0];
+
+          const uniq = new Set<string>();
+          let fCnt = 0;
+          s.sessionFloors.forEach(sf => {
+            sf.patrolChecks.forEach(c => {
+              const k = c.roomId || c.roomCodeSnapshot || c.id;
+              if (!uniq.has(k)) {
+                uniq.add(k);
+                if (c.condition === 'finding') fCnt++;
+              }
+            });
+          });
+
+          const checkedRooms = uniq.size;
+          const doneFloors = s.sessionFloors.filter(sf => sf.status === 'completed').length;
+          const qrFloors = s.sessionFloors.filter(sf => sf.qrValidated).length;
+          let rate = totalActiveRooms > 0 ? Math.min(100, Math.round((checkedRooms / totalActiveRooms) * 100)) : 100;
+          if (s.status === 'completed' && checkedRooms >= totalActiveRooms) rate = 100;
+
+          const st = formatWitaTime(s.startedAt);
+          const en = s.completedAt ? formatWitaTime(s.completedAt) : (s.status === 'in_progress' ? '...' : '—');
+          const dur = formatDurationMinutes(s.startedAt, s.completedAt);
+          const timeCol = st ? `${st} - ${en}${dur ? ` (${dur})` : ''}` : '—';
+          const statusLabel = s.status === 'completed' ? 'SELESAI (100%)' : s.status === 'in_progress' ? 'BERJALAN' : 'SEBAGIAN';
+          const noteClean = cleanSessionNotes(s.notes, s.status);
+
+          const r = ws.getRow(rIdx++);
+          r.height = 20;
+          const vals = [
+            idx + 1,
+            dateWita,
+            `Patroli #${slotNum} (${slotObj.startTime}-${slotObj.endTime})`,
+            resolveHospitalShiftLabel(s.startedAt, s.shift?.name),
+            timeCol,
+            s.user?.name || 'Petugas',
+            s.user?.employeeId || '-',
+            `${doneFloors}/${totalActiveFloors}`,
+            `${qrFloors}/${totalActiveFloors}`,
+            `${checkedRooms}/${totalActiveRooms}`,
+            `${rate}%`,
+            statusLabel,
+            fCnt > 0 ? `${fCnt} Temuan • ${noteClean}` : noteClean,
+          ];
+
+          vals.forEach((v, i) => {
+            const cell = r.getCell(i + 1);
+            cell.value = v;
+            cell.font = { name: 'Arial', size: 9.5, bold: i === 5, color: { argb: PALETTE.black } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: idx % 2 === 1 ? PALETTE.zebraRow : PALETTE.white } };
+            cell.alignment = {
+              vertical: 'middle',
+              horizontal: [2, 5, 12].includes(i) ? 'left' : 'center',
+              wrapText: i === 12,
+            };
+            cell.border = BLACK_THIN_BORDER;
+          });
+
+          applyToneFill(r.getCell(12), s.status === 'completed' ? 'success' : s.status === 'in_progress' ? 'warn' : 'danger');
+        });
+      }
+
+      renderCetakBukuSignatures(ws, rIdx, 13, 'Diverifikasi Oleh,', 'PJ. SECURITY / DANRU', 'Mengetahui,', 'KA. INSTALASI K3RS / SARPRAS');
+    };
+
+    // ========================================================================
+    // SHEET BUILDER 4: PERINGKAT KINERJA SECURITY
+    // ========================================================================
+    const buildRankingSheet = () => {
+      const ws = wb.addWorksheet('Peringkat Security');
+      ws.columns = [
+        { width: 15 }, // A: Peringkat
+        { width: 14 }, // B: NIK
+        { width: 28 }, // C: Nama Petugas
+        { width: 15 }, // D: Sesi Selesai
+        { width: 15 }, // E: Sesi Sebagian
+        { width: 18 }, // F: Total Ruangan
+        { width: 15 }, // G: Ketuntasan
+        { width: 16 }, // H: Temuan
+        { width: 15 }, // I: Skor Disiplin
+        { width: 26 }, // J: Penghargaan
+      ];
+
+      let rRow = renderCetakBukuHeader(
+        ws,
+        logoImageId,
+        10,
+        `LAPORAN PERINGKAT & DISIPLIN PETUGAS SECURITY — ${targetMonthName.toUpperCase()} ${year}`,
+        [
+          ['Periode Evaluasi :', `Bulan ${targetMonthName} ${year}`],
+          ['Personel Aktif :', `${securityUsersForRanking.length} Petugas Security`],
+        ],
+        [
+          ['Dasar Penilaian :', 'Sesi Selesai (+10), Ketuntasan, Temuan (+15), Tidak Lengkap (-20)'],
+          ['Dicetak Pada :', printedAtStr],
+        ],
+        'landscape'
+      );
+
+      const hdr = rRow++;
+      ws.getRow(hdr).height = 25;
+      [
+        'PERINGKAT',
+        'NIK',
+        'NAMA PETUGAS SECURITY',
+        'SESI SELESAI',
+        'SESI SEBAGIAN',
+        'TOTAL RUANGAN CEK',
+        'KETUNTASAN',
+        'TEMUAN DILAPORKAN',
+        'SKOR DISIPLIN',
+        'PENGHARGAAN / BADGE',
+      ].forEach((h, i) => styleFormalHeaderCell(ws.getRow(hdr).getCell(i + 1), h));
+
+      ws.views = [{ state: 'frozen', ySplit: hdr, showGridLines: false }];
 
       const leaderboard = securityUsersForRanking
         .map(u => {
@@ -1826,52 +1743,143 @@ export async function GET(request: NextRequest) {
         .sort((a, b) => b.score - a.score || b.completed - a.completed || b.totalRoomsChecked - a.totalRoomsChecked);
 
       leaderboard.forEach((u, idx) => {
-        const rankLabel =
-          idx === 0
-            ? '🥇 Juara 1'
-            : idx === 1
-              ? '🥈 Juara 2'
-              : idx === 2
-                ? '🥉 Juara 3'
-                : `Peringkat #${idx + 1}`;
+        const r = ws.getRow(rRow++);
+        r.height = 21;
+        const rankLabel = idx === 0 ? 'Juara 1' : idx === 1 ? 'Juara 2' : idx === 2 ? 'Juara 3' : `#${idx + 1}`;
+        const vals = [
+          rankLabel,
+          u.employeeId,
+          u.name,
+          `${u.completed} Sesi`,
+          `${u.incomplete} Sesi`,
+          `${u.totalRoomsChecked} Ruangan`,
+          `${u.onTimeRate}%`,
+          `${u.findingsCount} Laporan`,
+          u.score,
+          u.badges,
+        ];
 
-        const r = styleDataRow(
-          ws,
-          rRow++,
-          [
-            rankLabel,
-            u.employeeId,
-            u.name,
-            `${u.completed} Sesi`,
-            `${u.incomplete} Sesi`,
-            `${u.totalRoomsChecked} Ruangan`,
-            `${u.onTimeRate}%`,
-            `${u.findingsCount} Temuan`,
-            u.score,
-            u.badges,
-          ],
-          idx % 2 === 1,
-          ['center', 'center', 'left', 'center', 'center', 'center', 'center', 'center', 'center', 'left']
-        );
+        const rowBg = idx === 0 ? PALETTE.goldBg : idx === 1 ? PALETTE.silverBg : idx === 2 ? PALETTE.bronzeBg : PALETTE.white;
 
-        if (idx < 3) {
-          const medalBg = idx === 0 ? COLORS.goldBg : idx === 1 ? COLORS.silverBg : COLORS.bronzeBg;
-          for (let c = 1; c <= 10; c++) {
-            r.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: medalBg } };
-            if (c <= 3 || c === 9) {
-              r.getCell(c).font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.navyDark } };
-            }
-          }
-        }
+        vals.forEach((v, i) => {
+          const cell = r.getCell(i + 1);
+          cell.value = v;
+          cell.font = { name: 'Arial', size: 9.5, bold: idx < 3 && (i <= 2 || i === 8), color: { argb: PALETTE.black } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rowBg } };
+          cell.alignment = { vertical: 'middle', horizontal: i === 2 || i === 9 ? 'left' : 'center' };
+          cell.border = BLACK_THIN_BORDER;
+        });
 
-        if (u.completed > 0 || u.incomplete > 0) {
-          applyBadgeCellStyle(r.getCell(7), u.onTimeRate >= 90 ? 'success' : u.onTimeRate >= 70 ? 'warn' : 'danger');
+        if (u.completed + u.incomplete > 0) {
+          applyToneFill(r.getCell(7), u.onTimeRate >= 90 ? 'success' : u.onTimeRate >= 70 ? 'warn' : 'danger');
         }
       });
+
+      renderCetakBukuSignatures(ws, rRow, 10, 'Diverifikasi Oleh,', 'PJ. SECURITY / DANRU', 'Mengetahui,', 'KA. INSTALASI K3RS / SARPRAS');
     };
 
-    // Assemble sheets putting the primary requested view FIRST as the active tab!
-    if (type === 'compliance') {
+    // ========================================================================
+    // SHEET BUILDER 5: BUKU TEMUAN KENDALA
+    // ========================================================================
+    const buildFindingsSheet = () => {
+      const ws = wb.addWorksheet('Temuan Kendala');
+      ws.columns = [
+        { width: 6 },
+        { width: 16 },
+        { width: 20 },
+        { width: 17 },
+        { width: 26 },
+        { width: 15 },
+        { width: 42 },
+        { width: 18 },
+        { width: 20 },
+      ];
+
+      let fRow = renderCetakBukuHeader(
+        ws,
+        logoImageId,
+        9,
+        'BUKU REGISTER TEMUAN KENDALA FASILITAS & KEAMANAN',
+        [
+          ['Periode Laporan :', periodLabel],
+          ['Total Laporan :', `${findings.length} Temuan`],
+        ],
+        [
+          ['Tindak Lanjut :', `${findings.filter(f => f.status === 'resolved').length} Selesai • ${findings.filter(f => f.status !== 'resolved').length} Aktif`],
+          ['Dicetak Pada :', printedAtStr],
+        ],
+        'landscape'
+      );
+
+      const hdr = fRow++;
+      ws.getRow(hdr).height = 24;
+      ['NO', 'NO. TIKET', 'TANGGAL & JAM', 'LANTAI', 'RUANGAN', 'KATEGORI', 'DESKRIPSI KENDALA', 'STATUS', 'PELAPOR'].forEach((h, i) =>
+        styleFormalHeaderCell(ws.getRow(hdr).getCell(i + 1), h)
+      );
+      ws.views = [{ state: 'frozen', ySplit: hdr, showGridLines: false }];
+
+      if (findings.length === 0) {
+        const r = ws.getRow(fRow++);
+        r.height = 22;
+        ws.mergeCells(`B${r.number}:I${r.number}`);
+        r.getCell(1).value = '—';
+        r.getCell(2).value = 'NIHIL — Tidak ada laporan temuan kendala dalam rentang periode ini (Situasi Aman Terkendali).';
+        for (let c = 1; c <= 9; c++) {
+          r.getCell(c).border = BLACK_THIN_BORDER;
+          r.getCell(c).font = { name: 'Arial', size: 9.5, color: { argb: PALETTE.textDark } };
+        }
+      } else {
+        findings.forEach((f, idx) => {
+          const r = ws.getRow(fRow++);
+          r.height = 21;
+          const stLabel = f.status === 'resolved' ? 'SELESAI' : f.status === 'in_progress' ? 'PROSES' : 'BARU';
+          const vals = [
+            idx + 1,
+            f.findingNumber,
+            `${formatShortDateIndo(f.createdAt)} ${formatWitaTime(f.createdAt)}`,
+            f.floorNameSnapshot || 'Umum',
+            f.roomNameSnapshot || f.room?.name || 'Umum',
+            String(f.category || '').toUpperCase(),
+            f.description,
+            stLabel,
+            f.user?.name || 'Petugas',
+          ];
+          vals.forEach((v, i) => {
+            const cell = r.getCell(i + 1);
+            cell.value = v;
+            cell.font = { name: 'Arial', size: 9.5, color: { argb: PALETTE.black } };
+            cell.border = BLACK_THIN_BORDER;
+            cell.alignment = {
+              vertical: 'middle',
+              horizontal: [0, 1, 2, 5, 7].includes(i) ? 'center' : 'left',
+              wrapText: i === 6,
+            };
+          });
+          applyToneFill(r.getCell(8), f.status === 'resolved' ? 'success' : f.status === 'in_progress' ? 'warn' : 'danger');
+        });
+      }
+
+      renderCetakBukuSignatures(ws, fRow, 9, 'Diverifikasi Oleh,', 'PJ. SECURITY / DANRU', 'Mengetahui,', 'KA. INSTALASI K3RS / SARPRAS');
+    };
+
+    // ========================================================================
+    // ASSEMBLE SHEETS BY EXPORT TYPE (INCLUDING INDIVIDUAL BUKU PATROLI FOR DAILY!)
+    // ========================================================================
+    if (type === 'daily') {
+      buildMatrixSheet();
+      buildSummarySheet();
+      // For Daily Export, ALSO include each completed/active session's exact "Buku Patroli #X" sheet (persis Cetak Buku!)
+      const usedNames = new Set<string>(wb.worksheets.map(w => w.name));
+      sessions.forEach((sess, idx) => {
+        const slot = resolveEffectivePatrolNumber(sess, schedulesForSlots);
+        let sheetName = `Buku Patroli #${slot}`;
+        if (usedNames.has(sheetName)) sheetName = `Buku Patroli #${slot} (${idx + 1})`;
+        usedNames.add(sheetName);
+        const wsSess = wb.addWorksheet(sheetName);
+        populateBukuPatroliSessionSheet(wsSess, logoImageId, sess, allFloorsWithRooms, schedulesForSlots, totalActiveRooms);
+      });
+      buildFindingsSheet();
+    } else if (type === 'compliance') {
       buildComplianceMonthlySheet();
       buildRankingSheet();
       buildSummarySheet();
@@ -1882,16 +1890,14 @@ export async function GET(request: NextRequest) {
       buildSummarySheet();
     } else if (type === 'monthly') {
       buildComplianceMonthlySheet();
-      buildSummarySheet();
       buildMatrixSheet();
+      buildSummarySheet();
       buildRankingSheet();
       buildFindingsSheet();
-      buildRoomChecksLogSheet();
     } else {
-      // daily & weekly
+      // weekly
       buildSummarySheet();
       buildMatrixSheet();
-      buildRoomChecksLogSheet();
       buildFindingsSheet();
     }
 

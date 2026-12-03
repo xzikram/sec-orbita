@@ -208,6 +208,9 @@ export default function SecurityLayout({
         const lowerMsg = errorMsg.toLowerCase();
         if (
           lowerMsg.includes('aborted') ||
+          lowerMsg.includes('onabort') ||
+          lowerMsg.includes('renderedcameraimpl') ||
+          lowerMsg.includes('play() request was interrupted') ||
           lowerMsg.includes('aborterror') ||
           lowerMsg.includes('the operation was aborted') ||
           lowerMsg.includes('resizeobserver') ||
@@ -234,6 +237,9 @@ export default function SecurityLayout({
         if (
           reasonName === 'AbortError' ||
           lowerMsg.includes('aborted') ||
+          lowerMsg.includes('onabort') ||
+          lowerMsg.includes('renderedcameraimpl') ||
+          lowerMsg.includes('play() request was interrupted') ||
           lowerMsg.includes('aborterror') ||
           lowerMsg.includes('the operation was aborted') ||
           lowerMsg.includes('signal is aborted') ||

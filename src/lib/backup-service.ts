@@ -417,11 +417,12 @@ function resolveSafeBackupTarget(backupRootDir: string, backupName: string): { c
 }
 
 export async function restoreFullBackup(backupName: string): Promise<{ success: boolean; message: string }> {
+  const dynFs = await import(/*turbopackIgnore: true*/ 'fs');
   const rootDir = getAppRoot();
   const backupRootDir = path.join(/*turbopackIgnore: true*/ rootDir, 'backups');
   const { cleanName, targetPath: selectedBackupPath } = resolveSafeBackupTarget(backupRootDir, backupName);
 
-  if (!fs.existsSync(selectedBackupPath)) {
+  if (!dynFs.existsSync(selectedBackupPath)) {
     throw new Error(`Berkas cadangan ${cleanName} tidak ditemukan di server!`);
   }
 
@@ -430,10 +431,10 @@ export async function restoreFullBackup(backupName: string): Promise<{ success: 
   let tempDirToClean: string | null = null;
   if (cleanName.endsWith('.tar.gz')) {
     const tempExtract = path.join(/*turbopackIgnore: true*/ backupRootDir, `temp_restore_${Date.now()}`);
-    fs.mkdirSync(tempExtract, { recursive: true });
+    dynFs.mkdirSync(tempExtract, { recursive: true });
     const { execFileSync } = await import('child_process');
     execFileSync('tar', ['-xzf', selectedBackupPath, '-C', tempExtract]);
-    const children = fs.readdirSync(tempExtract);
+    const children = dynFs.readdirSync(tempExtract);
     extractedPath = children.length > 0 ? path.join(/*turbopackIgnore: true*/ tempExtract, children[0]) : tempExtract;
     tempDirToClean = tempExtract;
   }
@@ -521,26 +522,27 @@ export async function verifyBackupAuthorization(password: string, adminUserId?: 
 }
 
 export async function deleteBackup(backupName: string): Promise<{ success: boolean; message: string }> {
+  const dynFs = await import(/*turbopackIgnore: true*/ 'fs');
   const rootDir = getAppRoot();
   const backupRootDir = path.join(/*turbopackIgnore: true*/ rootDir, 'backups');
   const { cleanName, targetPath } = resolveSafeBackupTarget(backupRootDir, backupName);
   const sidecarPath = `${targetPath}.json`;
 
-  if (!fs.existsSync(targetPath)) {
+  if (!dynFs.existsSync(targetPath)) {
     throw new Error(`Berkas cadangan ${cleanName} tidak ditemukan di server.`);
   }
 
   // 1. Hapus berkas utama / folder
-  if (fs.statSync(targetPath).isDirectory()) {
-    fs.rmSync(targetPath, { recursive: true, force: true });
+  if (dynFs.statSync(targetPath).isDirectory()) {
+    dynFs.rmSync(targetPath, { recursive: true, force: true });
   } else {
-    fs.unlinkSync(targetPath);
+    dynFs.unlinkSync(targetPath);
   }
 
   // 2. Hapus sidecar jika ada
-  if (fs.existsSync(sidecarPath)) {
+  if (dynFs.existsSync(sidecarPath)) {
     try {
-      fs.unlinkSync(sidecarPath);
+      dynFs.unlinkSync(sidecarPath);
     } catch {}
   }
 
@@ -548,9 +550,9 @@ export async function deleteBackup(backupName: string): Promise<{ success: boole
   const baseFolderName = cleanName.replace(/\.tar\.gz$/, '');
   if (baseFolderName && baseFolderName !== cleanName) {
     const { targetPath: uncompressedFolder } = resolveSafeBackupTarget(backupRootDir, baseFolderName);
-    if (fs.existsSync(uncompressedFolder) && fs.statSync(uncompressedFolder).isDirectory()) {
+    if (dynFs.existsSync(uncompressedFolder) && dynFs.statSync(uncompressedFolder).isDirectory()) {
       try {
-        fs.rmSync(uncompressedFolder, { recursive: true, force: true });
+        dynFs.rmSync(uncompressedFolder, { recursive: true, force: true });
       } catch {}
     }
   }

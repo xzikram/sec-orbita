@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { resolveEffectivePatrolNumber, getMakassarTimeParts } from '@/lib/shifts';
 
 export async function GET(request: NextRequest) {
   const auth = await getAuthUser();
@@ -119,18 +120,33 @@ export async function GET(request: NextRequest) {
       };
     });
 
+    const effectivePatrolNum = resolveEffectivePatrolNumber(session);
+    const slotStartHour = (effectivePatrolNum - 1) * 3;
+    const slotEndHour = effectivePatrolNum === 8 ? 0 : effectivePatrolNum * 3;
+    const slotStartStr = `${String(slotStartHour).padStart(2, '0')}:00`;
+    const slotEndStr = `${String(slotEndHour).padStart(2, '0')}:00`;
+    const shiftNameResolved = session.startedAt
+      ? (getMakassarTimeParts(session.startedAt).hour >= 7 && getMakassarTimeParts(session.startedAt).hour < 19 ? 'Shift Pagi' : 'Shift Malam')
+      : (session.shift?.name || 'Shift Patroli');
+
     return NextResponse.json({
       session: {
         id: session.id,
-        date: session.patrolDate,
-        patrolNumber: session.patrolNumber,
+        date: session.startedAt
+          ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(session.startedAt)
+          : session.patrolDate,
+        patrolNumber: effectivePatrolNum,
         status: session.status,
         startedAt: session.startedAt,
         completedAt: session.completedAt,
         notes: session.notes,
         officer: session.user || { name: 'Petugas Security', employeeId: 'SEC' },
-        schedule: session.schedule || { name: `Ronda #${session.patrolNumber}`, startTime: '—', endTime: '—' },
-        shift: session.shift || { name: 'Shift Patroli' },
+        schedule: {
+          name: `Patroli ${effectivePatrolNum}`,
+          startTime: slotStartStr,
+          endTime: slotEndStr,
+        },
+        shift: { name: shiftNameResolved },
       },
       floors: floorMatrix,
     });
