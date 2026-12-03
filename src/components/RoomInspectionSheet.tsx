@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from 'react';
 import CameraCapture from '@/components/CameraCapture';
 import { submitRoomCheck, submitFinding } from '@/lib/data-client';
+import { cacheRecentFloorPhoto } from '@/lib/whatsapp-share';
 import { reportClientError } from '@/lib/error-reporter';
 import { getDefaultChecklistItems } from '@/lib/offline-cache';
 import {
@@ -520,6 +521,10 @@ export default function RoomInspectionSheet({
         navigator.vibrate([60, 40, 100]);
       }
 
+      if (photo) {
+        cacheRecentFloorPhoto(activeSessionId, currentRoom.code, photo);
+      }
+
       // Update local cached active session in localStorage
       try {
         const cachedRaw = localStorage.getItem('cached-active-session');
@@ -536,9 +541,12 @@ export default function RoomInspectionSheet({
                 id: result.checkId || `check-${currentRoom.id}-${Date.now()}`,
                 roomId: currentRoom.id,
                 roomCodeSnapshot: currentRoom.code,
+                roomNameSnapshot: currentRoom.name,
                 acStatus: acStatus || 'not_available',
                 lightStatus: lightStatus === 'not_available' ? 'off' : (lightStatus || 'off'),
                 condition: condition || 'normal',
+                remarks: remarks || undefined,
+                photoUrl: result.photoUrl || undefined,
                 checkedAt: new Date().toISOString(),
               };
               if (existingIdx !== -1) {

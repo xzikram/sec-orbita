@@ -21,7 +21,7 @@ export interface PreDownloadResult {
   error?: string;
 }
 
-export const CATALOG_CACHE_VERSION = 'sec-patrol-v34';
+export const CATALOG_CACHE_VERSION = 'sec-patrol-v35';
 
 let activeCatalogSync: Promise<PreDownloadResult> | null = null;
 

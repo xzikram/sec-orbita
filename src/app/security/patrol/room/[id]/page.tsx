@@ -4,6 +4,7 @@ import { use, useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import CameraCapture from '@/components/CameraCapture';
 import { submitRoomCheck, submitFinding } from '@/lib/data-client';
+import { cacheRecentFloorPhoto } from '@/lib/whatsapp-share';
 import { getCachedSettings, fetchAndCacheSettings } from '@/lib/settings-client';
 import { reportClientError } from '@/lib/error-reporter';
 import {
@@ -697,6 +698,10 @@ export default function RoomCheckPage({
         navigator.vibrate([60, 40, 100]);
       }
 
+      if (photo) {
+        cacheRecentFloorPhoto(activeSessionId, room.code, photo);
+      }
+
       // Update local cached active session instantly without heavy network overfetching
       try {
         const cachedRaw = localStorage.getItem('cached-active-session');
@@ -713,9 +718,12 @@ export default function RoomCheckPage({
                 id: result.checkId || `check-${room.id}-${Date.now()}`,
                 roomId: room.id,
                 roomCodeSnapshot: room.code,
+                roomNameSnapshot: room.name,
                 acStatus: acStatus || 'not_available',
                 lightStatus: lightStatus === 'not_available' ? 'off' : (lightStatus || 'off'),
                 condition: condition || 'normal',
+                remarks: remarks || undefined,
+                photoUrl: result.photoUrl || undefined,
                 checkedAt: new Date().toISOString(),
               };
               if (existingIdx !== -1) {

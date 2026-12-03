@@ -43,7 +43,7 @@ export async function checkServerReachable(timeoutMs = 1000): Promise<boolean> {
 }
 
 // Unified client to route check submissions to API (online) or IndexedDB (offline)
-export async function submitRoomCheck(payload: RoomCheckPayload): Promise<{ success: boolean; mode: 'online' | 'offline'; error?: string; checkId?: string }> {
+export async function submitRoomCheck(payload: RoomCheckPayload): Promise<{ success: boolean; mode: 'online' | 'offline'; error?: string; checkId?: string; photoUrl?: string | null }> {
   const isOnline = typeof window !== 'undefined' && navigator.onLine;
 
   // If browser reports offline, go straight to IndexedDB instantly
@@ -76,7 +76,7 @@ export async function submitRoomCheck(payload: RoomCheckPayload): Promise<{ succ
 
     if (res.ok) {
       const data = await res.json().catch(() => null);
-      return { success: true, mode: 'online', checkId: data?.id };
+      return { success: true, mode: 'online', checkId: data?.id, photoUrl: data?.photoUrl || null };
     }
 
     const data = await res.json().catch(() => ({}));

@@ -260,8 +260,11 @@ export default function ExportReportPage() {
 
   const handleDownloadExcel = () => {
     let exportType: string = type;
-    if (activeTab === 'compliance') exportType = 'compliance';
-    else if (activeTab === 'ranking') exportType = 'ranking';
+    if (type === 'monthly') {
+      if (activeTab === 'compliance') exportType = 'compliance';
+      else if (activeTab === 'ranking') exportType = 'ranking';
+      else exportType = 'monthly';
+    }
     const url = `/api/reports/excel?type=${exportType}&date=${date}&shift=${shiftFilter}`;
     window.open(url, '_blank');
   };
@@ -314,7 +317,12 @@ export default function ExportReportPage() {
           <select 
             className={styles.select}
             value={type}
-            onChange={(e) => setType(e.target.value as any)}
+            onChange={(e) => {
+              const nextType = e.target.value as 'daily' | 'weekly' | 'monthly';
+              setType(nextType);
+              if (nextType === 'daily') setActiveTab('matrix');
+              else if (nextType === 'weekly') setActiveTab('summary');
+            }}
           >
             <option value="daily">Harian (1 Hari)</option>
             <option value="weekly">Mingguan (7 Hari)</option>

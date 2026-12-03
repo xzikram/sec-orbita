@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { syncOfflineData } from '@/lib/sync';
 import { clearAllPatrolDrafts } from '@/lib/patrol-draft';
+import { generatePatrolSummaryWaText, shareReportToWhatsApp } from '@/lib/whatsapp-share';
 import {
   getOfflineCount,
   getCachedFloors,
@@ -451,7 +452,57 @@ export default function PatrolSummaryPage() {
       )}
 
       {/* Action buttons */}
-      <div className={styles.actions}>
+      <div className={styles.actions} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        <button
+          type="button"
+          onClick={async () => {
+            let officerName = session?.user?.name || '';
+            if (!officerName && typeof window !== 'undefined') {
+              try {
+                const raw = localStorage.getItem('cached-user');
+                if (raw) officerName = JSON.parse(raw)?.name || '';
+              } catch {}
+            }
+            const totalFloors = Math.max(12, cachedFloorList.length || 12);
+            const totalRooms = cachedFloorList.reduce((s: number, f: any) => s + (f.rooms?.length || 0), 0) || 134;
+            const summaryText = generatePatrolSummaryWaText({
+              patrolNumber,
+              scheduleName,
+              officerName,
+              startTime,
+              endTime,
+              durationStr,
+              roomsCheckedCount,
+              totalRoomsCount: totalRooms,
+              floorsCompletedCount,
+              totalFloorsCount: totalFloors,
+              findingsCount,
+              findingsList: sessionFindings,
+            });
+            await shareReportToWhatsApp(summaryText, []);
+          }}
+          style={{
+            width: '100%',
+            padding: '13px 16px',
+            backgroundColor: '#25D366',
+            color: '#ffffff',
+            border: 'none',
+            borderRadius: '12px',
+            fontSize: '14px',
+            fontWeight: 800,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '8px',
+            cursor: 'pointer',
+            boxShadow: '0 4px 14px rgba(37, 211, 102, 0.3)',
+          }}
+          id="btn-share-summary-wa"
+        >
+          <span>📲</span>
+          <span>Bagikan Rekap Selesai Patroli ke WhatsApp</span>
+        </button>
+
         <Link
           href="/security/dashboard"
           className="btn btn-primary btn-lg"

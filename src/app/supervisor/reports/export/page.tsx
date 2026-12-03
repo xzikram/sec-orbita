@@ -47,6 +47,7 @@ interface ReportData {
 
 export default function ExportReportPage() {
   const [type, setType] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [shiftFilter, setShiftFilter] = useState<'all' | 'pagi' | 'malam'>('all');
   const [date, setDate] = useState('');
   const [data, setData] = useState<ReportData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -81,6 +82,11 @@ export default function ExportReportPage() {
     window.print();
   };
 
+  const handleDownloadExcel = () => {
+    const url = `/api/reports/excel?type=${type}&date=${date}&shift=${shiftFilter}`;
+    window.open(url, '_blank');
+  };
+
   return (
     <div className={styles.container}>
       {/* Control Panel */}
@@ -107,6 +113,28 @@ export default function ExportReportPage() {
             onChange={(e) => setDate(e.target.value)}
           />
         </div>
+
+        <div className={styles.formGroup}>
+          <label className={styles.label}>Filter Shift</label>
+          <select
+            className={styles.select}
+            value={shiftFilter}
+            onChange={(e) => setShiftFilter(e.target.value as 'all' | 'pagi' | 'malam')}
+          >
+            <option value="all">Semua Shift</option>
+            <option value="pagi">Shift Pagi (07:00 - 19:00)</option>
+            <option value="malam">Shift Malam (19:00 - 07:00)</option>
+          </select>
+        </div>
+
+        <button
+          onClick={handleDownloadExcel}
+          className="btn btn-secondary"
+          style={{ height: '42px', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, background: '#107c41', color: '#ffffff', borderColor: '#0b592e' }}
+          disabled={loading || !data}
+        >
+          📊 Unduh Excel (.xlsx)
+        </button>
 
         <button 
           onClick={handlePrint}

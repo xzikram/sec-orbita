@@ -298,6 +298,7 @@ export async function POST(request: NextRequest) {
         });
 
     // Save photo if provided
+    let savedPhotoPath: string | null = null;
     if (photoBase64 && typeof photoBase64 === 'string' && photoBase64.length > 100) {
       try {
         const fs = await import('fs/promises');
@@ -311,6 +312,7 @@ export async function POST(request: NextRequest) {
 
         await fs.mkdir(publicUploadDir, { recursive: true }).catch(() => {});
         await fs.writeFile(path.join(/*turbopackIgnore: true*/ publicUploadDir, fileName), buffer);
+        savedPhotoPath = `/uploads/patrol/${fileName}`;
 
         const existingPhoto = await prisma.patrolPhoto.findFirst({
           where: { checkId: check.id },
@@ -369,6 +371,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         ...check,
+        photoUrl: savedPhotoPath,
         sessionId: targetSessionId,
         floorStatus: floorSummary?.status || 'in_progress',
         floorCompleted: floorSummary?.status === 'completed',
