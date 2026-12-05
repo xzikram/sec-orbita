@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
-import { resolveShiftForSchedule } from '@/lib/shifts';
+import { resolveShiftForSchedule, resolvePatrolSlotFromTime, getTodayMakassar } from '@/lib/shifts';
 
 // POST /api/patrol/sessions/override-next - Gracefully close an incomplete previous round and start the new round
 export async function POST(request: NextRequest) {
@@ -41,7 +41,7 @@ export async function POST(request: NextRequest) {
     }
 
     const now = new Date();
-    const todayMakassarStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Makassar' }).format(now);
+    const todayMakassarStr = getTodayMakassar();
     const patrolDate = new Date(todayMakassarStr);
 
     const timeMakassar = now.toLocaleTimeString('id-ID', {
@@ -109,24 +109,21 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // 2. Calculate next sequential patrol number for today (24-hour chronological sequence)
-    const todaySessions = await prisma.patrolSession.findMany({
-      where: { patrolDate },
-      select: { patrolNumber: true },
+    // 2. Permanent Rule: Flexible Patrol Numbering mapped by 3-hour slot starting 00:00 WITA (1..8)
+    const allSchedules = await prisma.patrolSchedule.findMany({
+      where: { isActive: true },
+      orderBy: { patrolNumber: 'asc' },
     });
-    const maxNumber = todaySessions.reduce((max, s) => Math.max(max, s.patrolNumber || 0), 0);
-    const nextPatrolNumber = maxNumber + 1;
-
-    // 3. Match schedule record if available (non-blocking reference)
-    const allSchedules = await prisma.patrolSchedule.findMany({ orderBy: { patrolNumber: 'asc' } });
-    const matchingSchedule = allSchedules.find(s => s.patrolNumber === nextPatrolNumber) || allSchedules[0] || null;
+    const slotInfo = resolvePatrolSlotFromTime(now, allSchedules);
+    const nextPatrolNumber = slotInfo.patrolNumber;
+    const matchingSchedule = slotInfo.schedule || allSchedules.find(s => s.patrolNumber === nextPatrolNumber) || null;
     const resolvedScheduleId = scheduleId || matchingSchedule?.id || null;
 
-    // Determine shift dynamically based on schedule and real-time clock
+    // Determine shift dynamically based on actual Makassar time (07:00-19:00 Pagi, 19:00-07:00 Malam)
     let sessionShiftId = auth.shiftId || '';
     try {
       const activeShifts = await prisma.shift.findMany({ where: { isActive: true } });
-      const resolved = resolveShiftForSchedule(matchingSchedule, activeShifts);
+      const resolved = resolveShiftForSchedule(matchingSchedule, activeShifts, now);
       if (resolved && 'id' in resolved && resolved.id) {
         sessionShiftId = resolved.id;
       }

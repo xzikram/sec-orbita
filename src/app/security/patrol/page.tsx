@@ -645,7 +645,7 @@ export default function PatrolPage() {
     return isReversed ? b.sortOrder - a.sortOrder : a.sortOrder - b.sortOrder;
   });
 
-  const totalRooms = floorProgress.reduce((sum: number, f: any) => sum + f.total, 0) || 133;
+  const totalRooms = floorProgress.reduce((sum: number, f: any) => sum + f.total, 0) || 134;
   const checkedRooms = floorProgress.reduce((sum: number, f: any) => sum + f.checked, 0);
   const overallProgress = totalRooms > 0 ? Math.min(100, Math.round((checkedRooms / totalRooms) * 100)) : 0;
   const isPatrolFullyCompleted = overallProgress === 100 && floorProgress.length > 0 && floorProgress.every((f: any) => f.computedStatus === 'completed');

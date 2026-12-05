@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
 import Link from 'next/link';
 import SyncStatus from '@/components/SyncStatus';
@@ -11,6 +11,7 @@ import { fetchAndCacheSettings } from '@/lib/settings-client';
 import { ensureFreshPatrolCatalog } from '@/lib/offline-cache';
 import { syncOfflineData } from '@/lib/sync';
 import { getOfflineCount } from '@/lib/db';
+import { patrolTorch, isActivePatrolRoute } from '@/lib/patrol-torch';
 import styles from './security.module.css';
 
 interface LayoutUser {
@@ -105,6 +106,44 @@ export default function SecurityLayout({
   const [currentUser, setCurrentUser] = useState<LayoutUser | null>(null);
   const [, setLiveShift] = useState<ShiftInfo>(() => getRealtimeShift());
   const [darkMode, setDarkMode] = useState(false);
+  const [torchWanted, setTorchWanted] = useState(false);
+  const [torchActive, setTorchActive] = useState(false);
+  const torchKeeperVideoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    patrolTorch.attachKeeperVideo(torchKeeperVideoRef.current);
+    const unsub = patrolTorch.subscribe((snap) => {
+      setTorchWanted(snap.torchWanted);
+      setTorchActive(snap.torchActive);
+    });
+    return () => {
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    patrolTorch.syncRouteAndVisibility(pathname);
+    const onVisOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        patrolTorch.pauseForBackground();
+      } else {
+        patrolTorch.syncRouteAndVisibility(pathname);
+      }
+    };
+    const handlePageHide = () => {
+      patrolTorch.pauseForBackground();
+    };
+    document.addEventListener('visibilitychange', onVisOrFocus);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', onVisOrFocus);
+    window.addEventListener('focus', onVisOrFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisOrFocus);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', onVisOrFocus);
+      window.removeEventListener('focus', onVisOrFocus);
+    };
+  }, [pathname]);
 
   useEffect(() => {
     const savedTheme = localStorage.getItem('theme');
@@ -339,6 +378,56 @@ export default function SecurityLayout({
         <SyncStatus />
         {children}
       </div>
+
+      {/* Persistent hidden rear-camera keeper video so LED blitz stays solid ON across rooms & checklists */}
+      <video
+        ref={torchKeeperVideoRef}
+        playsInline
+        muted
+        autoPlay
+        aria-hidden="true"
+        style={{
+          position: 'fixed',
+          width: '2px',
+          height: '2px',
+          bottom: 0,
+          right: 0,
+          opacity: 0.001,
+          pointerEvents: 'none',
+          zIndex: -1,
+        }}
+      />
+
+      {/* Persistent 1-Tap Blitz Off / Status Pill during active patrol */}
+      {isActivePatrolRoute(pathname) && torchWanted && (
+        <button
+          type="button"
+          onClick={() => patrolTorch.setTorchWanted(false)}
+          title="Blitz Patroli sedang aktif terus-menerus. Ketuk untuk mematikan senter."
+          id="btn-floating-torch-off"
+          style={{
+            position: 'fixed',
+            right: '14px',
+            bottom: '76px',
+            zIndex: 85,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '6px',
+            padding: '8px 12px',
+            borderRadius: '999px',
+            border: '1.5px solid #d97706',
+            background: torchActive ? 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' : '#92400e',
+            color: '#ffffff',
+            fontSize: '12px',
+            fontWeight: 800,
+            boxShadow: '0 6px 18px rgba(217, 119, 6, 0.42)',
+            cursor: 'pointer',
+          }}
+        >
+          <span>🔦</span>
+          <span>{torchActive ? 'Blitz NYALA • Matikan' : 'Blitz Siap • Matikan'}</span>
+        </button>
+      )}
 
       <nav className="bottom-nav" id="bottom-nav">
         {navItems.map((item) =>

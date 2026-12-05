@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { getMakassarDayBoundsUtc } from '@/lib/shifts';
 
 export async function GET(request: NextRequest) {
   const auth = await getAuthUser();
@@ -9,28 +10,33 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const { dateStr, patrolDateUtc } = getMakassarDayBoundsUtc();
+    const [yNum, mNum, dNum] = dateStr.split('-').map(Number);
 
-    const startOfWeek = new Date(today);
-    startOfWeek.setDate(today.getDate() - today.getDay());
+    const dayLocalMidnight = new Date(`${dateStr}T00:00:00+08:00`);
+    const dayOfWeek = new Date(Date.UTC(yNum, mNum - 1, dNum)).getUTCDay();
+    const weekStartDate = new Date(Date.UTC(yNum, mNum - 1, dNum - dayOfWeek));
+    const startOfWeekStr = weekStartDate.toISOString().split('T')[0];
+    const startOfWeek = new Date(startOfWeekStr);
 
-    const startOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+    const startOfMonthStr = `${yNum}-${String(mNum).padStart(2, '0')}-01`;
+    const startOfMonth = new Date(startOfMonthStr);
 
-    const thirtyDaysAgo = new Date(today);
-    thirtyDaysAgo.setDate(today.getDate() - 30);
+    const thirtyDaysAgo = new Date(dayLocalMidnight.getTime() - 30 * 24 * 60 * 60 * 1000);
 
-    // 1. Total Patrols (Today, Week, Month) vs Targets
-    const [patrolsToday, patrolsWeek, patrolsMonth] = await Promise.all([
-      prisma.patrolSession.count({ where: { patrolDate: { gte: today } } }),
+    // 1. Total Patrols (Today, Week, Month) vs dynamic active schedules target
+    const [patrolsToday, patrolsWeek, patrolsMonth, activeScheduleCount] = await Promise.all([
+      prisma.patrolSession.count({ where: { patrolDate: { gte: patrolDateUtc } } }),
       prisma.patrolSession.count({ where: { patrolDate: { gte: startOfWeek } } }),
       prisma.patrolSession.count({ where: { patrolDate: { gte: startOfMonth } } }),
+      prisma.patrolSchedule.count({ where: { isActive: true } }),
     ]);
 
-    // Target: 8 patrols per day
-    const targetToday = 8;
-    const targetWeek = 56;
-    const targetMonth = 240;
+    const dailyTarget = activeScheduleCount > 0 ? activeScheduleCount : 8;
+    const daysInMonth = new Date(Date.UTC(yNum, mNum, 0)).getUTCDate();
+    const targetToday = dailyTarget;
+    const targetWeek = dailyTarget * 7;
+    const targetMonth = dailyTarget * daysInMonth;
 
     // 2. Compliance Rate per Security Officer
     const securityUsers = await prisma.user.findMany({
@@ -112,18 +118,17 @@ export async function GET(request: NextRequest) {
     });
 
     const trendMap: Record<string, number> = {};
-    // Pre-populate last 30 days
+    // Pre-populate last 30 days in WITA
     for (let i = 29; i >= 0; i--) {
-      const d = new Date(today);
-      d.setDate(today.getDate() - i);
-      const dateStr = d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' });
-      trendMap[dateStr] = 0;
+      const d = new Date(dayLocalMidnight.getTime() - i * 24 * 60 * 60 * 1000);
+      const dateStrLabel = d.toLocaleDateString('id-ID', { timeZone: 'Asia/Makassar', day: 'numeric', month: 'short' });
+      trendMap[dateStrLabel] = 0;
     }
 
     findings30Days.forEach(f => {
-      const dateStr = f.createdAt.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' });
-      if (dateStr in trendMap) {
-        trendMap[dateStr]++;
+      const dateStrLabel = f.createdAt.toLocaleDateString('id-ID', { timeZone: 'Asia/Makassar', day: 'numeric', month: 'short' });
+      if (dateStrLabel in trendMap) {
+        trendMap[dateStrLabel]++;
       }
     });
 

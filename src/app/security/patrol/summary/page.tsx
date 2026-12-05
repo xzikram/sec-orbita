@@ -8,6 +8,7 @@ import { generatePatrolSummaryWaText, shareReportToWhatsApp } from '@/lib/whatsa
 import {
   getOfflineCount,
   getCachedFloors,
+  getCachedFloorsWithRooms,
   getOfflineChecks,
   getOfflineFindings,
   getOfflineQrScans,
@@ -103,7 +104,7 @@ export default function PatrolSummaryPage() {
           getOfflineChecks().catch(() => []),
           getOfflineFindings().catch(() => []),
           getOfflineQrScans().catch(() => []),
-          getCachedFloors().catch(() => []),
+          getCachedFloorsWithRooms().then(r => (r && r.length > 0 ? r : getCachedFloors())).catch(() => []),
         ]);
         setCachedFloorList(cFloors);
 

@@ -21,7 +21,7 @@ export interface PreDownloadResult {
   error?: string;
 }
 
-export const CATALOG_CACHE_VERSION = 'sec-patrol-v36';
+export const CATALOG_CACHE_VERSION = 'sec-patrol-v37';
 
 let activeCatalogSync: Promise<PreDownloadResult> | null = null;
 
@@ -188,10 +188,10 @@ export async function downloadPatrolPackage(): Promise<PreDownloadResult> {
                 if (res.ok && res.status === 200 && !res.redirected) {
                   await cache.put(route, res);
                 }
-              } catch {}
+              } catch { }
             })
-          ).catch(() => {});
-        } catch {}
+          ).catch(() => { });
+        } catch { }
       }
 
       return {
@@ -237,11 +237,11 @@ export async function ensureFreshPatrolCatalog(force: boolean = false): Promise<
 export async function getResilientRoomsForFloor(floorIdOrCode: string): Promise<any[]> {
   try {
     if (typeof window !== 'undefined' && navigator.onLine) {
-      ensureFreshPatrolCatalog().catch(() => {});
+      ensureFreshPatrolCatalog().catch(() => { });
     }
     const cached = await getCachedRoomsByFloor(floorIdOrCode);
     if (cached && cached.length > 0) return cached.filter((r: any) => r.isActive !== false);
-  } catch {}
+  } catch { }
 
   return getFallbackRoomsByFloor(floorIdOrCode);
 }
@@ -250,7 +250,7 @@ export async function getResilientRoomById(roomId: string): Promise<any | null> 
   try {
     const cached = await getCachedRoomById(roomId);
     if (cached) return cached;
-  } catch {}
+  } catch { }
 
   return getFallbackRoomById(roomId);
 }
@@ -267,7 +267,7 @@ export async function clearApplicationCacheAndReload(redirectUrl: string = '/sec
   try {
     // 1. Flush any pending offline patrol data first if online so zero inspections are lost!
     if (navigator.onLine) {
-      await syncOfflineData().catch(() => {});
+      await syncOfflineData().catch(() => { });
     }
 
     // 2. Delete browser CacheStorage (HTML/JS shell caches only)
@@ -281,7 +281,7 @@ export async function clearApplicationCacheAndReload(redirectUrl: string = '/sec
       try {
         navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_CACHE' });
         navigator.serviceWorker.controller.postMessage({ type: 'SKIP_WAITING' });
-      } catch {}
+      } catch { }
     }
 
     // 4. Reset ONLY catalog version markers so fresh rooms/floors download immediately on reload.
@@ -290,15 +290,15 @@ export async function clearApplicationCacheAndReload(redirectUrl: string = '/sec
       localStorage.removeItem('patrol-catalog-version');
       localStorage.removeItem('offline-patrol-cache-time');
       localStorage.removeItem('pwa_prompt_dismissed_at');
-    } catch {}
+    } catch { }
 
     if ('serviceWorker' in navigator) {
       try {
         const registrations = await navigator.serviceWorker.getRegistrations();
         for (const reg of registrations) {
-          await reg.update().catch(() => {});
+          await reg.update().catch(() => { });
         }
-      } catch {}
+      } catch { }
     }
   } catch (err) {
     console.error('Error in clearApplicationCacheAndReload:', err);

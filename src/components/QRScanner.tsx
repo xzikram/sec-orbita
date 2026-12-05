@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
+import { patrolTorch, probeAndApplyTrackTorch, readSavedTorchPreference } from '@/lib/patrol-torch';
 import styles from './qr-scanner.module.css';
 
 interface QRScannerProps {
@@ -32,24 +33,6 @@ function playSuccessBeep() {
   } catch {}
 }
 
-const TORCH_STORAGE_KEY = 'patrol-camera-torch';
-
-function readSavedTorchPreference(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return localStorage.getItem(TORCH_STORAGE_KEY) === 'on';
-  } catch {
-    return false;
-  }
-}
-
-function writeSavedTorchPreference(enabled: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.setItem(TORCH_STORAGE_KEY, enabled ? 'on' : 'off');
-  } catch {}
-}
-
 export default function QRScanner({ onScan, onError, onCancel, floorName, hideHeader = false }: QRScannerProps) {
   const scannerRef = useRef<HTMLDivElement>(null);
   const html5QrRef = useRef<any>(null);
@@ -57,8 +40,8 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
   const statusRef = useRef<'loading' | 'scanning' | 'success' | 'error'>('loading');
   const camerasRef = useRef<any[]>([]);
   const activeCamIndexRef = useRef(0);
-  const preferredTorchRef = useRef<boolean>(readSavedTorchPreference());
   const torchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const torchRetryTimer2Ref = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isBusyRef = useRef(false);
   const mountedRef = useRef(true);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -82,10 +65,21 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
     activeCamIndexRef.current = activeCamIndex;
   }, [activeCamIndex]);
 
-  const stopScannerCleanly = useCallback(async () => {
+  useEffect(() => {
+    return patrolTorch.subscribe((snap) => {
+      if (!mountedRef.current) return;
+      setTorchOn(snap.torchWanted);
+    });
+  }, []);
+
+  const stopScannerCleanly = useCallback(async (resumeKeeper = false) => {
     if (torchRetryTimerRef.current) {
       clearTimeout(torchRetryTimerRef.current);
       torchRetryTimerRef.current = null;
+    }
+    if (torchRetryTimer2Ref.current) {
+      clearTimeout(torchRetryTimer2Ref.current);
+      torchRetryTimer2Ref.current = null;
     }
 
     // 1. Detach html5-qrcode's internal video.onabort listener FIRST so stopping/unmounting never throws
@@ -127,6 +121,10 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
         vEl.srcObject = null;
       }
     } catch {}
+
+    if (resumeKeeper) {
+      patrolTorch.resumeAfterExternalCamera();
+    }
   }, []);
 
   const startScanner = useCallback(async (selectedCameraId?: string, isRetry = false) => {
@@ -142,7 +140,10 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
     try {
       if (!scannerRef.current) return;
 
-      await stopScannerCleanly();
+      // Pause any background keeper flashlight track cleanly BEFORE Html5Qrcode opens hardware camera!
+      patrolTorch.pauseForExternalCamera();
+      await stopScannerCleanly(false);
+      await new Promise(r => setTimeout(r, 120));
 
       if (!mountedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
         return;
@@ -208,8 +209,12 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
               vEl.onabort = null;
               vEl.onerror = null;
             }
-            qrInstance.stop().catch(() => {});
-          } catch (e) {}
+            qrInstance.stop()
+              .then(() => patrolTorch.resumeAfterExternalCamera())
+              .catch(() => patrolTorch.resumeAfterExternalCamera());
+          } catch (e) {
+            patrolTorch.resumeAfterExternalCamera();
+          }
           setTimeout(() => onScan(decodedText), 500);
         },
         () => {
@@ -218,12 +223,12 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
       );
 
       if (!mountedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
-        await stopScannerCleanly();
+        await stopScannerCleanly(false);
         return;
       }
 
       // Ensure video element plays and is not paused/black, and auto-enable sticky blitz if supported!
-      preferredTorchRef.current = readSavedTorchPreference();
+      const wantTorch = patrolTorch.isTorchWanted();
       if (scannerRef.current) {
         const videoEl = scannerRef.current.querySelector('video');
         if (videoEl) {
@@ -237,34 +242,50 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
 
           const media = (videoEl.srcObject as MediaStream | null) || null;
           const track = media?.getVideoTracks?.()?.[0];
-          let supportsTorch = false;
-          try {
-            const caps = (track as any)?.getCapabilities?.();
-            supportsTorch = Boolean(caps?.torch);
-          } catch {}
-          setHasTorch(supportsTorch);
 
-          if (supportsTorch && preferredTorchRef.current && track) {
-            setTorchOn(true);
+          if (track) {
             try {
-              await (track as any).applyConstraints({ advanced: [{ torch: true }] });
+              const caps = (track as any)?.getCapabilities?.();
+              if (caps && 'torch' in caps) setHasTorch(Boolean(caps.torch));
             } catch {}
-            torchRetryTimerRef.current = setTimeout(() => {
-              if (mountedRef.current && preferredTorchRef.current && track.readyState === 'live') {
-                try {
-                  (track as any).applyConstraints({ advanced: [{ torch: true }] }).catch(() => {});
-                } catch {}
-              }
-            }, 240);
-          } else {
-            setTorchOn(false);
+
+            if (wantTorch) {
+              setTorchOn(true);
+              await probeAndApplyTrackTorch(track, true, (supported) => {
+                if (mountedRef.current) setHasTorch(supported);
+              });
+              torchRetryTimerRef.current = setTimeout(() => {
+                if (mountedRef.current && patrolTorch.isTorchWanted() && track.readyState === 'live') {
+                  probeAndApplyTrackTorch(track, true, (supported) => {
+                    if (mountedRef.current) setHasTorch(supported);
+                  }).catch(() => {});
+                }
+              }, 240);
+              torchRetryTimer2Ref.current = setTimeout(() => {
+                if (mountedRef.current && patrolTorch.isTorchWanted() && track.readyState === 'live') {
+                  probeAndApplyTrackTorch(track, true, (supported) => {
+                    if (mountedRef.current) setHasTorch(supported);
+                  }).catch(() => {});
+                }
+              }, 560);
+            } else {
+              setTorchOn(false);
+              torchRetryTimerRef.current = setTimeout(() => {
+                if (mountedRef.current && track.readyState === 'live') {
+                  try {
+                    const caps = (track as any)?.getCapabilities?.();
+                    if (caps && 'torch' in caps) setHasTorch(Boolean(caps.torch));
+                  } catch {}
+                }
+              }, 260);
+            }
           }
         }
       }
 
       setStatus('scanning');
     } catch (err: any) {
-      await stopScannerCleanly();
+      await stopScannerCleanly(false);
       const msg = err instanceof Error ? err.message : String(err || 'Kamera tidak dapat dibuka');
       const isPermDenied = msg.includes('NotAllowed') || msg.includes('Permission');
       const isNotFound = msg.includes('NotFound') || msg.includes('DevicesNotFoundError');
@@ -311,7 +332,7 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
         clearTimeout(resumeTimerRef.current);
         resumeTimerRef.current = null;
       }
-      stopScannerCleanly();
+      stopScannerCleanly(false);
     };
 
     const resumeOnForeground = () => {
@@ -368,7 +389,7 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
       window.removeEventListener('pagehide', pauseOnBackground);
       window.removeEventListener('pageshow', resumeOnForeground);
       window.removeEventListener('focus', resumeOnForeground);
-      stopScannerCleanly();
+      stopScannerCleanly(true);
     };
   }, [startScanner, stopScannerCleanly]);
 
@@ -385,19 +406,10 @@ export default function QRScanner({ onScan, onError, onCancel, floorName, hideHe
   const handleToggleTorch = async () => {
     const videoEl = scannerRef.current?.querySelector('video') || null;
     const media = (videoEl?.srcObject as MediaStream | null) || null;
-    const track = media?.getVideoTracks?.()?.[0];
-    if (!track) return;
-    try {
-      const nextState = !torchOn;
-      preferredTorchRef.current = nextState;
-      writeSavedTorchPreference(nextState);
-      setTorchOn(nextState);
-      await (track as any).applyConstraints({
-        advanced: [{ torch: nextState }],
-      });
-    } catch (err) {
-      console.warn('QR torch toggle warning:', err);
-    }
+    const track = media?.getVideoTracks?.()?.[0] || null;
+    const nextState = !torchOn;
+    setTorchOn(nextState);
+    await patrolTorch.setTorchWanted(nextState, track);
   };
 
   const handleFileScan = async (e: React.ChangeEvent<HTMLInputElement>) => {

@@ -3,6 +3,7 @@
 import { useRef, useState, useCallback, useEffect } from 'react';
 import imageCompression from 'browser-image-compression';
 import { getCachedSettings } from '@/lib/settings-client';
+import { patrolTorch, probeAndApplyTrackTorch, readSavedTorchPreference } from '@/lib/patrol-torch';
 import styles from './camera-capture.module.css';
 
 interface CameraCaptureProps {
@@ -25,24 +26,6 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-const TORCH_STORAGE_KEY = 'patrol-camera-torch';
-
-function readSavedTorchPreference(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return localStorage.getItem(TORCH_STORAGE_KEY) === 'on';
-  } catch {
-    return false;
-  }
-}
-
-function writeSavedTorchPreference(enabled: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.setItem(TORCH_STORAGE_KEY, enabled ? 'on' : 'off');
-  } catch {}
-}
-
 export default function CameraCapture({ onCapture, onCancel, watermarkText, roomName, officerName }: CameraCaptureProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -50,7 +33,7 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
   const capturedRef = useRef<string | null>(null);
   const isCapturingRef = useRef(false);
   const facingModeRef = useRef<'environment' | 'user'>('environment');
-  const preferredTorchRef = useRef<boolean>(readSavedTorchPreference());
+  const hasAcquiredConsumerRef = useRef(false);
   const torchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isStartingRef = useRef(false);
   const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -77,26 +60,40 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     facingModeRef.current = facingMode;
   }, [facingMode]);
 
-  const stopCameraTracks = useCallback(() => {
+  useEffect(() => {
+    return patrolTorch.subscribe((snap) => {
+      if (!mountedRef.current) return;
+      setTorchOn(snap.torchWanted);
+      if (facingModeRef.current === 'environment' && snap.hasTorch) {
+        setHasTorch(true);
+      }
+    });
+  }, []);
+
+  const releasePreviewStream = useCallback((forceHardwareStop = false) => {
     if (torchRetryTimerRef.current) {
       clearTimeout(torchRetryTimerRef.current);
       torchRetryTimerRef.current = null;
     }
     try {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach(t => {
-          try {
-            t.onended = null;
-            t.stop();
-          } catch {}
-        });
-        streamRef.current = null;
-      }
       if (videoRef.current) {
+        videoRef.current.onabort = null;
+        videoRef.current.onerror = null;
         videoRef.current.srcObject = null;
       }
     } catch {}
+    streamRef.current = null;
     setStream(null);
+    if (forceHardwareStop) {
+      if (hasAcquiredConsumerRef.current) {
+        hasAcquiredConsumerRef.current = false;
+        patrolTorch.releaseFromConsumer();
+      }
+      patrolTorch.pauseForBackground();
+    } else if (hasAcquiredConsumerRef.current) {
+      hasAcquiredConsumerRef.current = false;
+      patrolTorch.releaseFromConsumer();
+    }
   }, []);
 
   const startCamera = useCallback(async (facing: 'environment' | 'user', isRetry = false) => {
@@ -105,28 +102,21 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
     if (isStartingRef.current && !isRetry) return;
 
     isStartingRef.current = true;
-    setIsStarting(true);
+    // Show spinner only when opening cold; if reusing warm keeper stream, camera opens in ~0ms!
+    const reusingWarmStream = facing === 'environment' && patrolTorch.hasLiveEnvironmentStream();
+    if (!reusingWarmStream) {
+      setIsStarting(true);
+    }
     setError('');
-    stopCameraTracks();
-
-    // Sync latest sticky torch preference from localStorage
-    preferredTorchRef.current = readSavedTorchPreference();
+    releasePreviewStream(false);
 
     try {
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: facing,
-          width: { ideal: 1280 },
-          height: { ideal: 960 },
-        },
-        audio: false,
-      });
+      hasAcquiredConsumerRef.current = true;
+      const mediaStream = await patrolTorch.acquireStream(facing);
 
       // If user switched app or unmounted while awaiting camera permission/hardware
       if (!mountedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden') || capturedRef.current) {
-        mediaStream.getTracks().forEach(t => {
-          try { t.stop(); } catch {}
-        });
+        releasePreviewStream(true);
         return;
       }
 
@@ -134,63 +124,51 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
       setStream(mediaStream);
 
       const track = mediaStream.getVideoTracks()[0];
-      if (track) {
-        track.onended = () => {
-          // If OS/other app briefly revoked camera while still visible, auto-recover cleanly
-          if (mountedRef.current && typeof document !== 'undefined' && document.visibilityState === 'visible' && !capturedRef.current && !isCapturingRef.current) {
-            if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
-            resumeTimerRef.current = setTimeout(() => {
-              if (mountedRef.current && document.visibilityState === 'visible' && !capturedRef.current) {
-                startCamera(facingModeRef.current, true);
-              }
-            }, 350);
-          }
-        };
-      }
-
-      let supportsTorch = false;
-      try {
-        if (track && typeof (track as any).getCapabilities === 'function') {
-          const caps = (track as any).getCapabilities();
-          supportsTorch = Boolean(caps?.torch);
-        }
-      } catch {
-        supportsTorch = false;
-      }
-      setHasTorch(supportsTorch);
-
       if (videoRef.current) {
+        videoRef.current.onabort = null;
+        videoRef.current.onerror = null;
         videoRef.current.srcObject = mediaStream;
         await videoRef.current.play().catch(() => {});
       }
 
-      // Sticky Blitz: If officer previously turned torch ON, auto-enable it as soon as camera starts!
-      if (supportsTorch && facing === 'environment' && preferredTorchRef.current && track) {
-        setTorchOn(true);
-        try {
-          await (track as any).applyConstraints({
-            advanced: [{ torch: true }],
-          });
-        } catch {}
+      if (facing === 'environment' && track) {
+        const wantTorch = patrolTorch.isTorchWanted();
+        const caps = typeof (track as any).getCapabilities === 'function' ? (track as any).getCapabilities() : null;
+        let supportsTorch = Boolean(caps?.torch);
+        if (supportsTorch) setHasTorch(true);
 
-        // Second pass ~220ms after video frames begin flowing (ensures Android ISP applies torch reliably across Samsung/Oppo/Vivo/Xiaomi)
-        torchRetryTimerRef.current = setTimeout(() => {
-          if (
-            mountedRef.current &&
-            streamRef.current === mediaStream &&
-            preferredTorchRef.current &&
-            track.readyState === 'live'
-          ) {
-            try {
-              (track as any).applyConstraints({ advanced: [{ torch: true }] }).catch(() => {});
-            } catch {}
-          }
-        }, 220);
+        if (wantTorch) {
+          setTorchOn(true);
+          await probeAndApplyTrackTorch(track, true, (supported) => {
+            if (mountedRef.current) setHasTorch(supported);
+          });
+          torchRetryTimerRef.current = setTimeout(() => {
+            if (mountedRef.current && streamRef.current === mediaStream && patrolTorch.isTorchWanted() && track.readyState === 'live') {
+              probeAndApplyTrackTorch(track, true, (supported) => {
+                if (mountedRef.current) setHasTorch(supported);
+              }).catch(() => {});
+            }
+          }, 220);
+        } else {
+          setTorchOn(false);
+          // Re-probe capability after video playback begins (Android OEM Camera2 warm-up)
+          torchRetryTimerRef.current = setTimeout(() => {
+            if (mountedRef.current && streamRef.current === mediaStream && track.readyState === 'live') {
+              try {
+                const c = (track as any).getCapabilities?.();
+                if (c && 'torch' in c) {
+                  setHasTorch(Boolean(c.torch));
+                }
+              } catch {}
+            }
+          }, 250);
+        }
       } else {
+        setHasTorch(false);
         setTorchOn(false);
       }
     } catch (err: any) {
-      stopCameraTracks();
+      releasePreviewStream(true);
 
       // When returning from WhatsApp / Camera / Phone call on Android, hardware camera service
       // may need ~300-450ms to release lock from the previous app. Retry once automatically!
@@ -225,7 +203,7 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         setIsStarting(false);
       }
     }
-  }, [stopCameraTracks]);
+  }, [releasePreviewStream]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -236,7 +214,7 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         clearTimeout(resumeTimerRef.current);
         resumeTimerRef.current = null;
       }
-      stopCameraTracks();
+      releasePreviewStream(true);
     };
 
     const resumeOnForeground = () => {
@@ -288,14 +266,14 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
       window.removeEventListener('pagehide', releaseOnBackground);
       window.removeEventListener('pageshow', resumeOnForeground);
       window.removeEventListener('focus', resumeOnForeground);
-      stopCameraTracks();
+      releasePreviewStream(false);
     };
-  }, [startCamera, stopCameraTracks]);
+  }, [startCamera, releasePreviewStream]);
 
   const handleCancel = useCallback(() => {
-    stopCameraTracks();
+    releasePreviewStream(false);
     if (onCancel) onCancel();
-  }, [stopCameraTracks, onCancel]);
+  }, [releasePreviewStream, onCancel]);
 
   const switchCamera = () => {
     const newFacing = facingMode === 'environment' ? 'user' : 'environment';
@@ -305,21 +283,10 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
 
   const toggleTorch = async () => {
     const activeStream = streamRef.current || stream;
-    if (!activeStream) return;
-    try {
-      const track = activeStream.getVideoTracks()[0];
-      if (track) {
-        const nextState = !torchOn;
-        preferredTorchRef.current = nextState;
-        writeSavedTorchPreference(nextState);
-        setTorchOn(nextState);
-        await (track as any).applyConstraints({
-          advanced: [{ torch: nextState }],
-        });
-      }
-    } catch (err) {
-      console.warn('Torch toggle warning:', err);
-    }
+    const track = activeStream?.getVideoTracks?.()?.[0] || null;
+    const nextState = !torchOn;
+    setTorchOn(nextState);
+    await patrolTorch.setTorchWanted(nextState, track);
   };
 
   const addWatermark = (ctx: CanvasRenderingContext2D, width: number, height: number) => {
@@ -482,8 +449,8 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
       const srcH = video.videoHeight;
       const { file, preview } = await renderWatermarkedAndCompress(video, srcW, srcH);
 
-      // Immediately release hardware camera tracks so phone stays cool and QR scanner never conflicts!
-      stopCameraTracks();
+      // Hand preview stream back to PatrolTorchController (keeps LED ON if sticky torch enabled, stops otherwise)
+      releasePreviewStream(false);
 
       setCaptured(preview);
       onCapture(file, preview);
@@ -506,7 +473,7 @@ export default function CameraCapture({ onCapture, onCancel, watermarkText, room
         try {
           if (!canvasRef.current) return;
           const { file, preview } = await renderWatermarkedAndCompress(img, img.width, img.height);
-          stopCameraTracks();
+          releasePreviewStream(false);
           setCaptured(preview);
           onCapture(file, preview);
         } finally {

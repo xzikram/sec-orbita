@@ -83,8 +83,11 @@ export async function GET(request: NextRequest) {
   }
 
   const personal = searchParams.get('personal');
-  if (userId) {
-    // Security guards can only query another userId if not restricted, or keep personal scope
+  if (auth.role === 'security' && !summaryOnly && !id) {
+    // Non-summary detailed history queries for security officers are strictly scoped to their own sessions
+    where.userId = auth.id;
+  } else if (userId) {
+    // Security guards querying summary peer feed or admin/supervisor filtering by userId
     where.userId = auth.role === 'security' && personal === 'true' ? auth.id : userId;
   } else if (personal === 'true' && auth.role === 'security') {
     where.userId = auth.id;
@@ -130,6 +133,18 @@ export async function GET(request: NextRequest) {
       { startedAt: 'asc' },
     ],
   });
+
+  if (auth.role === 'security' && id && sessions.length > 0 && !summaryOnly) {
+    const allowed = sessions.filter(
+      s =>
+        s.userId === auth.id ||
+        Boolean(s.notes?.includes('[BERGABUNG:') && (s.notes.includes(auth.employeeId) || s.notes.includes(auth.name)))
+    );
+    if (allowed.length === 0) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+    return NextResponse.json(allowed);
+  }
 
   return NextResponse.json(sessions);
 }

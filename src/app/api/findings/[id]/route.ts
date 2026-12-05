@@ -44,6 +44,10 @@ export async function GET(
       return NextResponse.json({ error: 'Temuan tidak ditemukan' }, { status: 404 });
     }
 
+    if (auth.role === 'security' && finding.userId !== auth.id) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+
     return NextResponse.json(finding);
   } catch (error: unknown) {
     console.error('Fetch finding error:', error);

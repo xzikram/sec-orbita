@@ -8,6 +8,7 @@ import { getRoomsByFloor, floors as fallbackFloors, floors } from '@/lib/dummy-d
 import { resolveCurrentSchedule, getCachedSchedules, downloadPatrolPackage } from '@/lib/offline-cache';
 import {
   getCachedFloors,
+  getCachedFloorsWithRooms,
   getOfflineCount,
   clearTemporaryOfflineMedia,
   getOfflineChecks,
@@ -149,7 +150,7 @@ export default function SecurityDashboard() {
 
     try {
       setPrepareProgress(45);
-      setPrepareStatusText('Mengunduh katalog 12 Lantai & 133 Ruangan...');
+      setPrepareStatusText('Mengunduh katalog lantai & ruangan terbaru...');
       const res = await downloadPatrolPackage();
 
       // Ensure an active session exists locally for full offline patrol round
@@ -263,7 +264,7 @@ export default function SecurityDashboard() {
       } catch {}
 
       setPrepareProgress(45);
-      setPrepareStatusText('Mengunduh katalog 12 Lantai & 133 Ruangan...');
+      setPrepareStatusText('Mengunduh katalog lantai & ruangan terbaru...');
       const res = await downloadPatrolPackage();
 
       let cached = null;
@@ -318,7 +319,7 @@ export default function SecurityDashboard() {
       }
 
       setPrepareProgress(85);
-      setPrepareStatusText(`Menyimpan ${res.roomsCount || 133} ruangan & token QR fisik di HP...`);
+      setPrepareStatusText(`Menyimpan ${res.roomsCount || 134} ruangan & token QR fisik di HP...`);
       await new Promise(r => setTimeout(r, 200));
 
       setPrepareProgress(100);
@@ -341,7 +342,7 @@ export default function SecurityDashboard() {
 
     try {
       setPrepareProgress(45);
-      setPrepareStatusText('Mengunduh katalog 12 Lantai & 133 Ruangan...');
+      setPrepareStatusText('Mengunduh katalog lantai & ruangan terbaru...');
       await downloadPatrolPackage();
 
       let cached = null;
@@ -459,7 +460,7 @@ export default function SecurityDashboard() {
     floorsList: any[],
     offlineChecks: any[] = []
   ) => {
-    const baseTotalRooms = floorsList.reduce((sum: number, f: any) => sum + (f.rooms?.length || 0), 0) || 133;
+    const baseTotalRooms = floorsList.reduce((sum: number, f: any) => sum + (f.rooms?.length || 0), 0) || 134;
     if (activeSession?.status === 'completed') {
       return {
         totalRooms: baseTotalRooms,
@@ -570,7 +571,8 @@ export default function SecurityDashboard() {
 
       if (!Array.isArray(floors) || floors.length === 0) {
         try {
-          floors = await getCachedFloors();
+          floors = await getCachedFloorsWithRooms();
+          if (!floors || floors.length === 0) floors = await getCachedFloors();
         } catch {}
       }
       if (!Array.isArray(floors) || floors.length === 0) {
@@ -675,7 +677,7 @@ export default function SecurityDashboard() {
       setData({
         session: localActiveSess,
         incompleteSession: null,
-        totalRooms: 133,
+        totalRooms: 134,
         checkedRooms: 0,
         findingsCount: 0,
         floorsCompleted: 0,
@@ -741,7 +743,8 @@ export default function SecurityDashboard() {
 
         if (!Array.isArray(floors) || floors.length === 0) {
           try {
-            floors = await getCachedFloors();
+            floors = await getCachedFloorsWithRooms();
+            if (!floors || floors.length === 0) floors = await getCachedFloors();
           } catch {}
         }
         if (!Array.isArray(floors) || floors.length === 0) {
@@ -1473,7 +1476,7 @@ export default function SecurityDashboard() {
               Menyiapkan Patroli Offline
             </h3>
             <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '0 0 20px', lineHeight: 1.5 }}>
-              Menyimpan 12 Lantai, 133 Ruangan, dan QR Code agar patroli tetap aktif walau tanpa Wi-Fi.
+              Menyimpan seluruh lantai, ruangan aktif, dan QR Code agar patroli tetap berjalan walau tanpa Wi-Fi.
             </p>
 
             {/* Progress Bar */}

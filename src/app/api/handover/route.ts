@@ -73,12 +73,15 @@ export async function POST(request: NextRequest) {
 
     // Auto-detect target shift if not provided
     let targetShiftId = shiftId;
-    if (!targetShiftId && toUserId) {
+    if (toUserId) {
       const recipient = await prisma.user.findUnique({
         where: { id: toUserId },
-        select: { shiftId: true }
+        select: { id: true, isActive: true, shiftId: true },
       });
-      if (recipient?.shiftId) {
+      if (!recipient || !recipient.isActive) {
+        return NextResponse.json({ error: 'Petugas penerima serah terima tidak valid atau nonaktif' }, { status: 400 });
+      }
+      if (!targetShiftId && recipient.shiftId) {
         targetShiftId = recipient.shiftId;
       }
     }
@@ -150,12 +153,28 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: 'Handover ID is required' }, { status: 400 });
     }
 
+    const existing = await prisma.shiftHandover.findUnique({
+      where: { id },
+      select: { id: true, fromUserId: true, toUserId: true, status: true },
+    });
+    if (!existing) {
+      return NextResponse.json({ error: 'Catatan serah terima tidak ditemukan' }, { status: 404 });
+    }
+    if (auth.role === 'security') {
+      if (existing.fromUserId === auth.id) {
+        return NextResponse.json({ error: 'Tidak dapat mengonfirmasi serah terima yang Anda buat sendiri' }, { status: 403 });
+      }
+      if (existing.toUserId && existing.toUserId !== auth.id) {
+        return NextResponse.json({ error: 'Serah terima ini ditujukan khusus untuk petugas lain' }, { status: 403 });
+      }
+    }
+
     const handover = await prisma.shiftHandover.update({
       where: { id },
       data: {
         status: 'acknowledged',
-        toUserId: auth.id
-      }
+        toUserId: existing.toUserId || auth.id,
+      },
     });
 
     // Log activity

@@ -6,6 +6,7 @@ import { submitRoomCheck, submitFinding } from '@/lib/data-client';
 import { cacheRecentFloorPhoto } from '@/lib/whatsapp-share';
 import { reportClientError } from '@/lib/error-reporter';
 import { getDefaultChecklistItems } from '@/lib/offline-cache';
+import { patrolTorch } from '@/lib/patrol-torch';
 import {
   saveRoomDraft,
   loadRoomDraft,
@@ -101,11 +102,18 @@ export default function RoomInspectionSheet({
   const draftHydratedRoomRef = useRef<string | null>(null);
   const latestDraftRef = useRef<any>(null);
 
-  // Speech recognition states
+  // Speech recognition & continuous torch states
   const [isRecordingRemarks, setIsRecordingRemarks] = useState(false);
   const [isRecordingFinding, setIsRecordingFinding] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
+  const [sheetTorchOn, setSheetTorchOn] = useState(false);
   const recognitionRef = useRef<any>(null);
+
+  useEffect(() => {
+    return patrolTorch.subscribe((snap) => {
+      setSheetTorchOn(snap.torchWanted);
+    });
+  }, []);
 
   // Synchronize when parent passes a different room
   useEffect(() => {
@@ -749,9 +757,34 @@ export default function RoomInspectionSheet({
               <span className={styles.headerFloor}>{floor?.name}</span>
             </div>
           </div>
-          <span className={styles.stepBadge}>
-            {displayRoomOrder}/{totalRoomsCount}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+            {sheetTorchOn && (
+              <button
+                type="button"
+                onClick={() => patrolTorch.setTorchWanted(false)}
+                title="Matikan Blitz Patroli"
+                style={{
+                  background: '#f59e0b',
+                  color: '#ffffff',
+                  border: '1px solid #d97706',
+                  borderRadius: '999px',
+                  padding: '4px 8px',
+                  fontSize: '11px',
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                }}
+              >
+                <span>🔦</span>
+                <span>OFF</span>
+              </button>
+            )}
+            <span className={styles.stepBadge}>
+              {displayRoomOrder}/{totalRoomsCount}
+            </span>
+          </div>
         </div>
 
         {/* Slim progress bar */}

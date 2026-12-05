@@ -11,6 +11,7 @@ import {
   getDefaultChecklistItems,
   getResilientRoomById,
   getResilientRoomsForFloor,
+  ensureFreshPatrolCatalog,
 } from '@/lib/offline-cache';
 import {
   getCachedFloors,
@@ -319,6 +320,47 @@ export default function RoomCheckPage({
       }
     }
     loadData();
+    ensureFreshPatrolCatalog().catch(() => {});
+
+    const handleCatalogUpdated = (ev: any) => {
+      const updatedFloors = ev?.detail?.floors;
+      if (!Array.isArray(updatedFloors)) return;
+      for (const fl of updatedFloors) {
+        const roomsArr = Array.isArray(fl.rooms) ? fl.rooms.filter((r: any) => r.isActive !== false) : [];
+        const matched = roomsArr.find((r: any) => r.id === currentRoomId || r.code === currentRoomId);
+        if (matched) {
+          setRoom(matched);
+          setDbFloor(fl);
+          let orderedRooms = roomsArr;
+          try {
+            const cu = JSON.parse(localStorage.getItem('cached-user') || '{}');
+            const empId = cu?.employeeId || cu?.id || 'guest';
+            const fCode = String(fl.code || '').toUpperCase().trim();
+            const savedStr = fCode ? (localStorage.getItem(`patrol-order-codes-${empId}-${fCode}`) || localStorage.getItem(`patrol-order-codes-guest-${fCode}`)) : null;
+            if (savedStr) {
+              const savedCodes = JSON.parse(savedStr) as string[];
+              if (Array.isArray(savedCodes) && savedCodes.length > 0) {
+                orderedRooms = [...roomsArr].sort((a: any, b: any) => {
+                  const idxA = savedCodes.indexOf(String(a.code).toUpperCase());
+                  const idxB = savedCodes.indexOf(String(b.code).toUpperCase());
+                  if (idxA === -1 && idxB === -1) return (a.patrolOrder ?? 0) - (b.patrolOrder ?? 0);
+                  if (idxA === -1) return 1;
+                  if (idxB === -1) return -1;
+                  return idxA - idxB;
+                });
+              }
+            }
+          } catch {}
+          setFloorRooms(orderedRooms);
+          break;
+        }
+      }
+    };
+
+    window.addEventListener('patrol-catalog-updated', handleCatalogUpdated);
+    return () => {
+      window.removeEventListener('patrol-catalog-updated', handleCatalogUpdated);
+    };
   }, [currentRoomId]);
 
   // Auto-draft hydration & persistence for standalone room page (must stay above conditional returns)

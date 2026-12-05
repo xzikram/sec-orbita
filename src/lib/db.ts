@@ -301,6 +301,7 @@ export async function getCachedRoomsByFloor(floorIdOrCode: string): Promise<Cach
     const matchedFloor = allFloors.find(f => matchFloor(f, floorIdOrCode));
 
     const targetFloorId = matchedFloor ? matchedFloor.id : floorIdOrCode;
+    const knownFloorIds = new Set(allFloors.map(f => f.id));
     let targetFloorCode = matchedFloor ? matchedFloor.code.toUpperCase() : null;
 
     if (!targetFloorCode) {
@@ -334,18 +335,51 @@ export async function getCachedRoomsByFloor(floorIdOrCode: string): Promise<Cach
         const allRooms: CachedRoom[] = req.result || [];
         const filtered = allRooms
           .filter(r => {
-            // Priority 1: Strict room code prefix check (e.g. L1-01 -> L1, P4-01 -> P4)
+            // Priority 1: Exact DB floorId match (ensures newly added/moved/custom-coded rooms ALWAYS sync!)
+            if (matchedFloor && r.floorId) {
+              if (r.floorId === targetFloorId) return true;
+              if (knownFloorIds.has(r.floorId)) return false;
+            }
+            if (r.floorId === targetFloorId || r.floorId === floorIdOrCode) return true;
+            // Priority 2: Room code prefix fallback when floorId is missing/legacy
             if (targetFloorCode && r.code) {
               const roomPrefix = r.code.split('-')[0].toUpperCase();
               return roomPrefix === targetFloorCode;
             }
-            // Priority 2: Fallback to floorId match
-            return r.floorId === targetFloorId || r.floorId === floorIdOrCode;
+            return false;
           })
           .sort((a, b) => a.patrolOrder - b.patrolOrder);
         resolve(filtered);
       };
       req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function getCachedFloorsWithRooms(): Promise<CachedFloor[]> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction([STORE_MASTER_FLOORS, STORE_MASTER_ROOMS], 'readonly');
+      const floorReq = tx.objectStore(STORE_MASTER_FLOORS).getAll();
+      const roomReq = tx.objectStore(STORE_MASTER_ROOMS).getAll();
+      tx.oncomplete = () => {
+        const floorsList: CachedFloor[] = (floorReq.result || []).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+        const roomsList: CachedRoom[] = (roomReq.result || []).filter(r => r.isActive !== false);
+        const byFloorId = new Map<string, CachedRoom[]>();
+        for (const r of roomsList) {
+          if (!byFloorId.has(r.floorId)) byFloorId.set(r.floorId, []);
+          byFloorId.get(r.floorId)!.push(r);
+        }
+        const enriched = floorsList.map(f => ({
+          ...f,
+          rooms: (byFloorId.get(f.id) || []).sort((a, b) => (a.patrolOrder ?? 0) - (b.patrolOrder ?? 0)),
+        }));
+        resolve(enriched);
+      };
+      tx.onerror = () => resolve([]);
     });
   } catch {
     return [];

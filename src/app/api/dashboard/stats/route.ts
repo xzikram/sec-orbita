@@ -11,6 +11,7 @@ export async function GET() {
   const { patrolDateUtc: todayDate, startUtc: todayMidnight } = getMakassarDayBoundsUtc();
 
   const [
+    totalBuildings,
     totalUsers,
     totalSecurityOfficers,
     totalFloors,
@@ -26,6 +27,7 @@ export async function GET() {
     recentSessions,
     recentFindings,
   ] = await Promise.all([
+    prisma.building.count({ where: { isActive: true } }),
     prisma.user.count({ where: { isActive: true } }),
     prisma.user.count({ where: { role: 'security', isActive: true } }),
     prisma.floor.count({ where: { isActive: true } }),
@@ -89,6 +91,7 @@ export async function GET() {
   }));
 
   return NextResponse.json({
+    totalBuildings,
     totalUsers,
     totalSecurityOfficers,
     totalFloors,

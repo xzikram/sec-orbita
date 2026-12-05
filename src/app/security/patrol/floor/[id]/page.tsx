@@ -16,6 +16,7 @@ import { getCachedSettings, fetchAndCacheSettings } from '@/lib/settings-client'
 import { getResilientRoomsForFloor } from '@/lib/offline-cache';
 import {
   getCachedFloors,
+  getCachedFloorsWithRooms,
   matchFloor,
   getOfflineChecks,
   getOfflineQrScans,
@@ -155,10 +156,13 @@ export default function FloorDetailPage({
           } catch { }
         }
 
-        // 2. Resolve floor from IndexedDB master_floors if available
+        // 2. Resolve floor from IndexedDB master_floors (+ dynamic master_rooms) if available
         let matchedFloor: any = null;
         try {
-          const cachedFloors = await getCachedFloors();
+          let cachedFloors = await getCachedFloorsWithRooms();
+          if (!cachedFloors || cachedFloors.length === 0) {
+            cachedFloors = await getCachedFloors();
+          }
           setCachedFloorsList(cachedFloors);
           matchedFloor = cachedFloors.find((f: any) =>
             matchFloor ? matchFloor(f, id) : (
@@ -671,7 +675,9 @@ export default function FloorDetailPage({
     );
     if (!sf) return false;
     if (sf.status === 'completed') return true;
-    const flRooms = getRoomsByFloor(fl.id || flCode);
+    const flRooms = (Array.isArray(fl.rooms) && fl.rooms.length > 0)
+      ? fl.rooms.filter((r: any) => r.isActive !== false)
+      : getRoomsByFloor(fl.id || flCode);
     if (flRooms.length > 0) {
       const doneCodes = new Set<string>();
       if (Array.isArray(sf.patrolChecks)) {

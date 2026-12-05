@@ -5,6 +5,7 @@ import Link from 'next/link';
 import styles from './admin-dash.module.css';
 
 interface DashboardStats {
+  totalBuildings: number;
   totalUsers: number;
   totalSecurityOfficers: number;
   totalFloors: number;
@@ -71,7 +72,7 @@ export default function AdminDashboard() {
 
   const menuCards = [
     { href: '/admin/users', icon: '👥', label: 'User Management', count: stats?.totalUsers ?? '-', desc: 'Kelola akun petugas' },
-    { href: '/admin/buildings', icon: '🏢', label: 'Master Gedung', count: 1, desc: 'Data gedung RS' },
+    { href: '/admin/buildings', icon: '🏢', label: 'Master Gedung', count: stats?.totalBuildings ?? '-', desc: 'Data gedung RS' },
     { href: '/admin/floors', icon: '🏗️', label: 'Master Lantai', count: stats?.totalFloors ?? '-', desc: 'Data lantai & zona' },
     { href: '/admin/rooms', icon: '🚪', label: 'Master Ruangan', count: stats?.totalRooms ?? '-', desc: 'Data ruangan & checklist' },
     { href: '/admin/schedules', icon: '📅', label: 'Jadwal Patroli', count: stats?.totalSchedules ?? '-', desc: `${stats?.totalSchedules ?? 8} sesi patroli per hari` },

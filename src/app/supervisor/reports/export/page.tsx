@@ -87,6 +87,13 @@ export default function ExportReportPage() {
     window.open(url, '_blank');
   };
 
+  const filteredSessions = (data?.sessions || []).filter((s) => {
+    if (shiftFilter === 'all') return true;
+    const st = String(s.startTime || '').replace('.', ':');
+    const isPagi = st >= '07:00' && st < '19:00';
+    return shiftFilter === 'pagi' ? isPagi : !isPagi;
+  });
+
   return (
     <div className={styles.container}>
       {/* Control Panel */}
@@ -192,7 +199,7 @@ export default function ExportReportPage() {
           {/* Sesi Patroli List */}
           <div className={styles.section}>
             <h3 className={styles.sectionTitle}>Sesi Patroli Terlaksana</h3>
-            {data.sessions.length === 0 ? (
+            {filteredSessions.length === 0 ? (
               <p style={{ fontStyle: 'italic', fontSize: '13px', color: '#666' }}>Tidak ada sesi patroli terlaksana dalam periode ini.</p>
             ) : (
               <table className={styles.table}>
@@ -207,7 +214,7 @@ export default function ExportReportPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {data.sessions.map((sess, idx) => (
+                  {filteredSessions.map((sess, idx) => (
                     <tr key={sess.id}>
                       <td>#{sess.patrolNumber}</td>
                       <td>{sess.date}</td>

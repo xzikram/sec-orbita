@@ -7,8 +7,8 @@ import { getFloorById, getRoomsByFloor, floors, isRoomChecked } from '@/lib/dumm
 import { getCachedSettings, fetchAndCacheSettings } from '@/lib/settings-client';
 import WhatsAppFloorShareModal from '@/components/WhatsAppFloorShareModal';
 import { validateAnyOfficialFloorQr, isOfficialQrValidForFloor, getFloorByQrToken } from '@/lib/qr-constants';
-import { saveOfflineQrScan, getOfflineChecks, getCachedFloors, matchFloor } from '@/lib/db';
-import { getResilientRoomsForFloor } from '@/lib/offline-cache';
+import { saveOfflineQrScan, getOfflineChecks, getCachedFloors, getCachedFloorsWithRooms, matchFloor } from '@/lib/db';
+import { getResilientRoomsForFloor, ensureFreshPatrolCatalog } from '@/lib/offline-cache';
 import { syncOfflineData } from '@/lib/sync';
 import styles from './qrscan.module.css';
 
@@ -127,7 +127,10 @@ export default function QRScanPage({
 
         let targetFloorIdentifier: string = id;
         try {
-          const cachedFloors = await getCachedFloors();
+          let cachedFloors = await getCachedFloorsWithRooms();
+          if (!cachedFloors || cachedFloors.length === 0) {
+            cachedFloors = await getCachedFloors();
+          }
           if (Array.isArray(cachedFloors) && cachedFloors.length > 0) {
             setCachedFloorsList(cachedFloors);
           }
@@ -183,11 +186,33 @@ export default function QRScanPage({
       }
     }
     loadData();
+    ensureFreshPatrolCatalog().catch(() => {});
+
+    const handleCatalogUpdated = (ev: any) => {
+      const updatedFloors = ev?.detail?.floors;
+      if (!Array.isArray(updatedFloors) || updatedFloors.length === 0) return;
+      setCachedFloorsList(updatedFloors);
+      const matched = updatedFloors.find((f: any) =>
+        matchFloor ? matchFloor(f, id) : (
+          String(f.id).toLowerCase() === String(id).toLowerCase() ||
+          String(f.code || '').toLowerCase() === String(id).toLowerCase()
+        )
+      );
+      if (matched) {
+        setDbFloor(matched);
+        if (Array.isArray(matched.rooms)) {
+          setCachedRooms(matched.rooms.filter((r: any) => r.isActive !== false));
+        }
+      }
+    };
+
+    window.addEventListener('patrol-catalog-updated', handleCatalogUpdated);
 
     return () => {
       clearTimeout(safetyTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('patrol-catalog-updated', handleCatalogUpdated);
     };
   }, [id]);
 
@@ -244,7 +269,9 @@ export default function QRScanPage({
     );
     if (!sf) return false;
     if (sf.status === 'completed') return true;
-    const flRooms = getRoomsByFloor(fl.id || flCode);
+    const flRooms = (Array.isArray(fl.rooms) && fl.rooms.length > 0)
+      ? fl.rooms.filter((r: any) => r.isActive !== false)
+      : getRoomsByFloor(fl.id || flCode);
     if (flRooms.length > 0) {
       const doneCodes = new Set<string>();
       if (Array.isArray(sf.patrolChecks)) {

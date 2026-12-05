@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { getAuthUser } from '@/lib/auth';
+import { getMakassarDayBoundsUtc } from '@/lib/shifts';
 
 export async function GET(request: NextRequest) {
   const auth = await getAuthUser();
@@ -9,22 +10,21 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const { dateStr, patrolDateUtc } = getMakassarDayBoundsUtc();
+    const [yearNum, monthNum, dayNum] = dateStr.split('-').map(Number);
+    const monthPrefix = `${yearNum}-${String(monthNum).padStart(2, '0')}-01`;
+    const startOfMonth = new Date(monthPrefix);
+    const startOfMonthUtc = new Date(`${monthPrefix}T00:00:00+08:00`);
 
-    const startOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
-
-    // 1. Patrol Selesai vs Target
-    // Daily target: 8 schedules
-    // Monthly target: 8 * number of days passed in this month
-    const daysPassedInMonth = today.getDate();
-    const targetSchedules = 8 * daysPassedInMonth;
+    const activeScheduleCount = await prisma.patrolSchedule.count({ where: { isActive: true } });
+    const dailyTarget = activeScheduleCount > 0 ? activeScheduleCount : 8;
+    const targetSchedules = dailyTarget * dayNum;
 
     const actualSessions = await prisma.patrolSession.count({
       where: {
         patrolDate: {
           gte: startOfMonth,
-          lte: today
+          lte: patrolDateUtc
         },
         status: 'completed'
       }
@@ -37,7 +37,7 @@ export async function GET(request: NextRequest) {
     // 2. Average Response & Resolution Time
     const findingsThisMonth = await prisma.finding.findMany({
       where: {
-        createdAt: { gte: startOfMonth }
+        createdAt: { gte: startOfMonthUtc }
       },
       include: {
         updates: {
@@ -91,7 +91,7 @@ export async function GET(request: NextRequest) {
     // 3. Floor-level check completion rates
     const sessionFloors = await prisma.patrolSessionFloor.findMany({
       where: {
-        createdAt: { gte: startOfMonth }
+        createdAt: { gte: startOfMonthUtc }
       },
       select: {
         status: true

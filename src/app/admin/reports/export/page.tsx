@@ -361,7 +361,7 @@ export default function ExportReportPage() {
               value={floorFilter}
               onChange={(e) => setFloorFilter(e.target.value)}
             >
-              <option value="all">Semua Lantai (12 Lantai)</option>
+              <option value="all">Semua Lantai ({data?.matrix?.floors?.length || 12} Lantai)</option>
               {data?.matrix?.floors?.map(fl => (
                 <option key={fl.id} value={fl.id}>{fl.name}</option>
               ))}
@@ -476,7 +476,7 @@ export default function ExportReportPage() {
                     <div className={styles.kpiCard}>
                       <div className={styles.kpiLabel}>Sesi Sempurna (100%)</div>
                       <div className={styles.kpiValue} style={{ color: '#15803d' }}>{complianceData.summary.perfectSessionsCount}</div>
-                      <div className={styles.kpiSub}>{complianceData.period.totalRooms || 133} Ruangan Lengkap</div>
+                      <div className={styles.kpiSub}>{complianceData.period.totalRooms || 134} Ruangan Lengkap</div>
                     </div>
                     <div className={styles.kpiCard}>
                       <div className={styles.kpiLabel}>Sesi Sebagian (80-99%)</div>
@@ -593,7 +593,7 @@ export default function ExportReportPage() {
 
                   {/* Keterangan & Catatan Kepatuhan */}
                   <div style={{ fontSize: '11px', color: '#64748b', display: 'flex', gap: '16px', flexWrap: 'wrap', marginBottom: '20px', padding: '10px 14px', background: '#f8fafc', borderRadius: '6px' }}>
-                    <span>🟢 <strong>100%:</strong> Ronda tuntas seluruh {complianceData.period.totalRooms || 133} ruangan</span>
+                    <span>🟢 <strong>100%:</strong> Ronda tuntas seluruh {complianceData.period.totalRooms || 134} ruangan</span>
                     <span>🟡 <strong>80–99%:</strong> Sebagian besar selesai (ada ruangan terlewat/terkunci)</span>
                     <span>🔴 <strong>&lt;80% / 0%:</strong> Patroli tidak tuntas / terlewat</span>
                   </div>
